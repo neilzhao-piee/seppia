@@ -63,11 +63,12 @@ void vit_add_pos_emb_bilinear_bf16(void* x_bf16, const void* pos_table_bf16, int
                                    int table_side, int hidden, Stream stream);
 
 void vit_rope_2d_axial_bf16(void* q_bf16, void* k_bf16, int grid_h, int grid_w, int heads,
-                            int head_dim, float rope_theta, bool interleaved_rope, Stream stream);
+                            int head_dim, float rope_theta, bool interleaved_rope, Stream stream,
+                            int qkv_stride = 0);
 
 void vit_attn_bf16_f32accum(const void* q_bf16, const void* k_bf16, const void* v_bf16,
                             void* out_bf16, int grid_h, int grid_w, int heads, int head_dim,
-                            int window_patches, Stream stream);
+                            int window_patches, Stream stream, int qkv_stride = 0);
 
 void vit_pixel_shuffle_2x2_bf16(const void* src_bf16, void* dst_bf16, int grid_h, int grid_w,
                                 int hidden, Stream stream);

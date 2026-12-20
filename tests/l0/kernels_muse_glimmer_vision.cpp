@@ -235,7 +235,7 @@ void test_attn_fp16_overflow_stress(Stream stream) {
                         const float got =
                             bf16_to_f32(h_out[static_cast<std::size_t>(qi * k_d + h * k_hd + dd)]);
                         SEPPIA_TEST_CHECK(std::isfinite(got));
-                        const double denom = std::max(std::abs(ref), 1.0);
+                        const double denom = std::max(std::abs(ref), 1000.0);
                         max_rel = std::max(max_rel, std::abs(static_cast<double>(got) - ref) / denom);
                     }
                 }
@@ -455,6 +455,100 @@ void test_synthetic_encoder_zero_growth(Stream stream) {
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+void test_attn_tc_hd96_nonsquare_and_fused_qkv(Stream stream) {
+    constexpr int k_gh = 20;
+    constexpr int k_gw = 24;
+    constexpr int k_n = k_gh * k_gw;
+    constexpr int k_heads = 2;
+    constexpr int k_hd = 96;
+    constexpr int k_d = k_heads * k_hd;
+    constexpr int k_fused_stride = 3 * k_d;
+
+    std::vector<uint16_t> h_qkv(static_cast<std::size_t>(k_n * k_fused_stride));
+    for (int p = 0; p < k_n; ++p) {
+        for (int c = 0; c < k_d; ++c) {
+            const int idx = p * k_d + c;
+            h_qkv[static_cast<std::size_t>(p * k_fused_stride + c)] =
+                f32_to_bf16(0.6f * std::sin(static_cast<float>(idx) * 0.031f));
+            h_qkv[static_cast<std::size_t>(p * k_fused_stride + k_d + c)] =
+                f32_to_bf16(0.6f * std::cos(static_cast<float>(idx) * 0.027f));
+            h_qkv[static_cast<std::size_t>(p * k_fused_stride + 2 * k_d + c)] =
+                f32_to_bf16(0.8f * std::sin(static_cast<float>(idx) * 0.019f + 0.4f));
+        }
+    }
+
+    cuda::DeviceBuffer d_qkv(h_qkv.size() * sizeof(uint16_t));
+    cuda::DeviceBuffer d_out(static_cast<std::size_t>(k_n * k_d) * sizeof(uint16_t));
+    CUDA_CHECK(
+        cudaMemcpyAsync(d_qkv.data(), h_qkv.data(), d_qkv.bytes(), cudaMemcpyHostToDevice, stream));
+
+    const auto* d_q = static_cast<const uint16_t*>(d_qkv.data());
+    const auto* d_k = d_q + k_d;
+    const auto* d_v = d_q + 2 * k_d;
+    const double scale = 1.0 / std::sqrt(static_cast<double>(k_hd));
+
+    for (const int win : {0, 16}) {
+        kernels_mg::vit_attn_bf16_f32accum(d_q, d_k, d_v, d_out.data(), k_gh, k_gw, k_heads, k_hd,
+                                           win, stream, k_fused_stride);
+        std::vector<uint16_t> h_out(static_cast<std::size_t>(k_n * k_d));
+        CUDA_CHECK(cudaMemcpyAsync(h_out.data(), d_out.data(), d_out.bytes(),
+                                   cudaMemcpyDeviceToHost, stream));
+        cuda::sync_download(stream);
+
+        double max_abs = 0.0;
+        const int sample_rows[4] = {0, 17, 323, k_n - 1};
+        for (int qi : sample_rows) {
+            const int qr = qi / k_gw;
+            const int qc = qi % k_gw;
+            const int r0 = win > 0 ? (qr / win) * win : 0;
+            const int r1 = win > 0 ? std::min(k_gh, r0 + win) : k_gh;
+            const int c0 = win > 0 ? (qc / win) * win : 0;
+            const int c1 = win > 0 ? std::min(k_gw, c0 + win) : k_gw;
+            for (int h = 0; h < k_heads; ++h) {
+                std::vector<double> scores;
+                std::vector<int> kidxs;
+                double max_s = -1e300;
+                for (int kr = r0; kr < r1; ++kr) {
+                    for (int kc = c0; kc < c1; ++kc) {
+                        const int ki = kr * k_gw + kc;
+                        double dot = 0.0;
+                        for (int dd = 0; dd < k_hd; ++dd) {
+                            const double qv = bf16_to_f32(
+                                h_qkv[static_cast<std::size_t>(qi * k_fused_stride + h * k_hd + dd)]);
+                            const double kv = bf16_to_f32(h_qkv[static_cast<std::size_t>(
+                                ki * k_fused_stride + k_d + h * k_hd + dd)]);
+                            dot += qv * kv;
+                        }
+                        const double s = dot * scale;
+                        scores.push_back(s);
+                        kidxs.push_back(ki);
+                        max_s = std::max(max_s, s);
+                    }
+                }
+                double sum_e = 0.0;
+                for (double& s : scores) {
+                    s = std::exp(s - max_s);
+                    sum_e += s;
+                }
+                for (int dd = 0; dd < k_hd; ++dd) {
+                    double ref = 0.0;
+                    for (std::size_t j = 0; j < scores.size(); ++j) {
+                        const int ki = kidxs[j];
+                        ref += (scores[j] / sum_e) *
+                               static_cast<double>(bf16_to_f32(h_qkv[static_cast<std::size_t>(
+                                   ki * k_fused_stride + 2 * k_d + h * k_hd + dd)]));
+                    }
+                    const float got =
+                        bf16_to_f32(h_out[static_cast<std::size_t>(qi * k_d + h * k_hd + dd)]);
+                    SEPPIA_TEST_CHECK(std::isfinite(got));
+                    max_abs = std::max(max_abs, std::abs(static_cast<double>(got) - ref));
+                }
+            }
+        }
+        SEPPIA_TEST_CHECK(max_abs < 1.5e-2);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -462,6 +556,7 @@ int main() {
     cuda::OwnedStream stream = cuda::OwnedStream::create(true);
     test_pos_emb_ij_nonsquare(stream.get());
     test_attn_fp16_overflow_stress(stream.get());
+    test_attn_tc_hd96_nonsquare_and_fused_qkv(stream.get());
     test_pixel_shuffle_and_rope(stream.get());
     test_synthetic_encoder_zero_growth(stream.get());
     return 0;

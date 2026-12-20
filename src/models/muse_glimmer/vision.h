@@ -117,6 +117,8 @@ class VisionEncoder {
         VisionLinearSlot wq{};
         VisionLinearSlot wk{};
         VisionLinearSlot wv{};
+        VisionLinearSlot wqkv{};
+        bool has_fused_qkv = false;
         VisionLinearSlot wo{};
         VisionLinearSlot fc1{};
         VisionLinearSlot fc2{};

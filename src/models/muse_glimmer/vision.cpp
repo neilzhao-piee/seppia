@@ -305,6 +305,35 @@ void pack_bf16_from_bundle(const checkpoint::Bundle& b, std::string_view name, s
     }
 }
 
+VisionLinearSlot plan_fused_qkv_slot(Bump& b, const ResolvedLinear& q, const ResolvedLinear& k,
+                                     const ResolvedLinear& v) noexcept {
+    VisionLinearSlot slot{};
+    slot.rows = q.rows + k.rows + v.rows;
+    slot.cols = q.cols;
+    slot.format = q.format;
+    slot.data_off = vision_host::alloc_off(b, q.data_bytes + k.data_bytes + v.data_bytes);
+    if (q.scales_bytes > 0) {
+        slot.scales_off =
+            vision_host::alloc_off(b, q.scales_bytes + k.scales_bytes + v.scales_bytes);
+        slot.has_scales = true;
+    }
+    if (q.has_bias) {
+        slot.bias_off = vision_host::alloc_off(b, q.bias_bytes + k.bias_bytes + v.bias_bytes);
+        slot.has_bias = true;
+    }
+    return slot;
+}
+
+bool can_fuse_qkv(const ResolvedLinear& q, const ResolvedLinear& k,
+                  const ResolvedLinear& v) noexcept {
+    return q.format == k.format && k.format == v.format &&
+           q.format != weights::DenseFormat::nvfp4 && q.has_bias == k.has_bias &&
+           k.has_bias == v.has_bias && q.data_bytes == k.data_bytes &&
+           k.data_bytes == v.data_bytes && q.scales_bytes == k.scales_bytes &&
+           k.scales_bytes == v.scales_bytes && q.bias_bytes == k.bias_bytes &&
+           k.bias_bytes == v.bias_bytes;
+}
+
 void load_linear_slot(const checkpoint::Bundle& b, const ResolvedLinear& r, VisionLinearSlot& slot,
                       std::byte* base) {
     if (r.is_modelopt_nvfp4) {
@@ -348,6 +377,24 @@ void load_linear_slot(const checkpoint::Bundle& b, const ResolvedLinear& r, Visi
     if (r.has_bias) {
         pack_bf16_from_bundle(b, r.bias_name, static_cast<std::size_t>(r.rows),
                               base + slot.bias_off);
+    }
+}
+
+void load_fused_qkv_slot(const checkpoint::Bundle& b, const ResolvedLinear& q,
+                         const ResolvedLinear& k, const ResolvedLinear& v, VisionLinearSlot& slot,
+                         std::byte* base) {
+    const ResolvedLinear* parts[3] = {&q, &k, &v};
+    for (int i = 0; i < 3; ++i) {
+        VisionLinearSlot sub{};
+        sub.rows = parts[i]->rows;
+        sub.cols = parts[i]->cols;
+        sub.format = parts[i]->format;
+        sub.data_off = slot.data_off + static_cast<std::size_t>(i) * parts[i]->data_bytes;
+        sub.scales_off = slot.scales_off + static_cast<std::size_t>(i) * parts[i]->scales_bytes;
+        sub.bias_off = slot.bias_off + static_cast<std::size_t>(i) * parts[i]->bias_bytes;
+        sub.has_scales = slot.has_scales;
+        sub.has_bias = slot.has_bias;
+        load_linear_slot(b, *parts[i], sub, base);
     }
 }
 
@@ -514,9 +561,14 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
         ld.ln1_b = vision_host::alloc_off(lb, static_cast<std::size_t>(d) * sizeof(float));
         ld.ln2_w = vision_host::alloc_off(lb, static_cast<std::size_t>(d) * sizeof(float));
         ld.ln2_b = vision_host::alloc_off(lb, static_cast<std::size_t>(d) * sizeof(float));
-        ld.wq = plan_linear_slot(lb, lp.wq);
-        ld.wk = plan_linear_slot(lb, lp.wk);
-        ld.wv = plan_linear_slot(lb, lp.wv);
+        ld.has_fused_qkv = can_fuse_qkv(lp.wq, lp.wk, lp.wv);
+        if (ld.has_fused_qkv) {
+            ld.wqkv = plan_fused_qkv_slot(lb, lp.wq, lp.wk, lp.wv);
+        } else {
+            ld.wq = plan_linear_slot(lb, lp.wq);
+            ld.wk = plan_linear_slot(lb, lp.wk);
+            ld.wv = plan_linear_slot(lb, lp.wv);
+        }
         ld.wo = plan_linear_slot(lb, lp.wo);
         ld.fc1 = plan_linear_slot(lb, lp.fc1);
         ld.fc2 = plan_linear_slot(lb, lp.fc2);
@@ -591,9 +643,13 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
                          static_cast<std::size_t>(d), 1.0f, lb + ld.ln2_w);
             load_f32_vec(bundle, {p0 + "norm2.bias", p1 + "norm2.bias", gp + "ln2.bias"},
                          static_cast<std::size_t>(d), 0.0f, lb + ld.ln2_b);
-            load_linear_slot(bundle, lp.wq, ld.wq, lb);
-            load_linear_slot(bundle, lp.wk, ld.wk, lb);
-            load_linear_slot(bundle, lp.wv, ld.wv, lb);
+            if (ld.has_fused_qkv) {
+                load_fused_qkv_slot(bundle, lp.wq, lp.wk, lp.wv, ld.wqkv, lb);
+            } else {
+                load_linear_slot(bundle, lp.wq, ld.wq, lb);
+                load_linear_slot(bundle, lp.wk, ld.wk, lb);
+                load_linear_slot(bundle, lp.wv, ld.wv, lb);
+            }
             load_linear_slot(bundle, lp.wo, ld.wo, lb);
             load_linear_slot(bundle, lp.fc1, ld.fc1, lb);
             load_linear_slot(bundle, lp.fc2, ld.fc2, lb);
@@ -701,19 +757,36 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
                                                 cfg_.norm_eps}
                 .forward(c, x, xn);
 
-            auto q = c.alloc<__nv_bfloat16>(n_patches, d);
-            auto k = c.alloc<__nv_bfloat16>(n_patches, d);
-            auto v = c.alloc<__nv_bfloat16>(n_patches, d);
-            make_lin(ld.wq, lb).forward(c, xn, q);
-            make_lin(ld.wk, lb).forward(c, xn, k);
-            make_lin(ld.wv, lb).forward(c, xn, v);
+            if (ld.has_fused_qkv) {
+                auto qkv = c.alloc<__nv_bfloat16>(n_patches, 3 * d);
+                make_lin(ld.wqkv, lb).forward(c, xn, qkv);
+                if (!c.is_measuring()) {
+                    __nv_bfloat16* const qp = qkv.data;
+                    __nv_bfloat16* const kp = qkv.data + d;
+                    __nv_bfloat16* const vp = qkv.data + 2 * d;
+                    kernels_mg::vit_rope_2d_axial_bf16(qp, kp, grid_h, grid_w, cfg_.heads,
+                                                       cfg_.head_dim, cfg_.rope_theta,
+                                                       interleaved_rope_, c.stream, 3 * d);
+                    kernels_mg::vit_attn_bf16_f32accum(qp, kp, vp, xn.data, grid_h, grid_w,
+                                                       cfg_.heads, cfg_.head_dim, win, c.stream,
+                                                       3 * d);
+                }
+            } else {
+                auto q = c.alloc<__nv_bfloat16>(n_patches, d);
+                auto k = c.alloc<__nv_bfloat16>(n_patches, d);
+                auto v = c.alloc<__nv_bfloat16>(n_patches, d);
+                make_lin(ld.wq, lb).forward(c, xn, q);
+                make_lin(ld.wk, lb).forward(c, xn, k);
+                make_lin(ld.wv, lb).forward(c, xn, v);
 
-            if (!c.is_measuring()) {
-                kernels_mg::vit_rope_2d_axial_bf16(q.data, k.data, grid_h, grid_w, cfg_.heads,
-                                                   cfg_.head_dim, cfg_.rope_theta,
-                                                   interleaved_rope_, c.stream);
-                kernels_mg::vit_attn_bf16_f32accum(q.data, k.data, v.data, xn.data, grid_h, grid_w,
-                                                   cfg_.heads, cfg_.head_dim, win, c.stream);
+                if (!c.is_measuring()) {
+                    kernels_mg::vit_rope_2d_axial_bf16(q.data, k.data, grid_h, grid_w, cfg_.heads,
+                                                       cfg_.head_dim, cfg_.rope_theta,
+                                                       interleaved_rope_, c.stream);
+                    kernels_mg::vit_attn_bf16_f32accum(q.data, k.data, v.data, xn.data, grid_h,
+                                                       grid_w, cfg_.heads, cfg_.head_dim, win,
+                                                       c.stream);
+                }
             }
             make_lin(ld.wo, lb).add_to(c, xn, x);
         }
