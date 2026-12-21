@@ -1059,23 +1059,4 @@ void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     (void)vram_floor_bytes;
 }
 
-SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
-                                   const Sampling& sampling, std::span<const int32_t> stop_ids,
-                                   draft::Drafter& drafter,
-                                   const std::function<bool(std::span<const int32_t>)>& on_tokens,
-                                   CancelToken cancel, std::span<const int32_t> prompt_ids,
-                                   const SpecRoundHook* hook) {
-    (void)first_logits_dev;
-    (void)start_pos;
-    (void)max_new_tokens;
-    (void)sampling;
-    (void)stop_ids;
-    (void)drafter;
-    (void)on_tokens;
-    (void)cancel;
-    (void)prompt_ids;
-    (void)hook;
-    throw std::runtime_error("muse_glimmer::run_spec_decode: spec.cpp not wired yet");
-}
-
 }  // namespace seppia::models::muse_glimmer

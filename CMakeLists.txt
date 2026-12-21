@@ -845,6 +845,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/muse_glimmer/kernels/ops.cu
     src/models/muse_glimmer/load.cpp
     src/models/muse_glimmer/muse_glimmer.cpp
+    src/models/muse_glimmer/spec.cpp
     src/models/muse_glimmer/state.cpp
   )
   target_link_libraries(seppia_model_muse_glimmer PUBLIC

@@ -5,6 +5,8 @@
 #include "models/common/registry.h"
 #include "models/muse_glimmer/arch.h"
 #include "models/muse_glimmer/muse_glimmer.h"
+#include "core/memory.h"
+#include "seppia/draft.h"
 #include "seppia/edit.h"
 
 #include <nlohmann/json.hpp>
@@ -152,6 +154,49 @@ int32_t argmax_of(const std::vector<float>& v) {
     }
     return best;
 }
+
+class MockRejectDrafter final : public draft::Drafter {
+  public:
+    MockRejectDrafter() : draft_dev_(3u * sizeof(int32_t)) {}
+
+    draft::Kind kind() const noexcept override { return draft::Kind::suffix; }
+    bool has_taps() const noexcept override { return false; }
+    int max_tokens() const noexcept override { return 3; }
+    uint64_t fingerprint_hash() const noexcept override { return 0xCAFEu; }
+    draft::Proposal proposal_buffers() const noexcept override {
+        return draft::Proposal{.mode = draft::Mode::greedy_only,
+                               .tokens_dev = static_cast<const int32_t*>(draft_dev_.data()),
+                               .max_tokens = 3,
+                               .host_count = 3};
+    }
+    void reset(Stream) override {}
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+    draft::Proposal propose(int32_t anchor, int, float, uint64_t, Stream stream) override {
+        const std::array<int32_t, 3> bogus = {
+            (anchor + 53) % 256,
+            (anchor + 107) % 256,
+            (anchor + 179) % 256,
+        };
+        CUDA_CHECK(cudaMemcpyAsync(draft_dev_.data(), bogus.data(), bogus.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        return proposal_buffers();
+    }
+    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+                            uint64_t, Stream) override {
+        return proposal_buffers();
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+
+  private:
+    cuda::DeviceBuffer draft_dev_;
+};
 
 }  // namespace
 
@@ -339,6 +384,38 @@ int main() {
     creq.slots = std::span<const models::SlotInput>(&si_clean2, 1);
     const models::BatchResult cres2 = rt->step_batch(creq);
     SEPPIA_TEST_EQ(cres2.sampled_tokens[0], argmax_of(post_reject_logits));
+
+    rt->copy_slot(slot0, ckpt0);
+    std::vector<int32_t> ref_seq;
+    ref_seq.push_back(next_tok);
+    int32_t cur = next_tok;
+    for (int step = 0; step < 5; ++step) {
+        std::vector<float> lv(static_cast<std::size_t>(rt->vocab_size()));
+        rt->set_inputs(std::span<const int32_t>(&cur, 1), 20 + step);
+        rt->copy_logits_to_host(rt->run_step(1), lv);
+        cur = argmax_of(lv);
+        ref_seq.push_back(cur);
+    }
+
+    rt->reset_slot(0);
+    rt->set_slot_pages(0, pages0);
+    const auto pr_fresh = rt->prefill(req_full);
+    MockRejectDrafter reject_drafter;
+    Sampling spec_greedy{};
+    spec_greedy.temperature = 0.0f;
+    std::vector<int32_t> spec_seq;
+    const auto st = rt->run_spec_decode(
+        pr_fresh.last_logits_dev, 20, 6, spec_greedy, {}, reject_drafter,
+        [&](std::span<const int32_t> toks) {
+            spec_seq.insert(spec_seq.end(), toks.begin(), toks.end());
+            return true;
+        },
+        CancelToken{}, prompt, nullptr);
+    SEPPIA_TEST_EQ(st.generated_tokens, 6);
+    SEPPIA_TEST_EQ(spec_seq.size(), ref_seq.size());
+    for (std::size_t i = 0; i < ref_seq.size(); ++i) {
+        SEPPIA_TEST_EQ(spec_seq[i], ref_seq[i]);
+    }
 
     return 0;
 }

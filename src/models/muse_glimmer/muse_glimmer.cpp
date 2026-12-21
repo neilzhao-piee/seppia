@@ -116,6 +116,11 @@ void Runtime::bind_drafter(draft::Drafter* drafter) {
         invalidate_step_graphs();
         return;
     }
+    if (weights_->embed_on_host && drafter_->kind() == draft::Kind::dflash2) {
+        SEPPIA_CHECK(weights_->embed.format == weights::DenseFormat::bf16,
+                     "muse_glimmer::bind_drafter: DFlash2 with pinned host-staged embed requires "
+                     "BF16 or UVA-mapped embed_tokens");
+    }
     const std::span<const int> requested = drafter_->requested_tap_layers();
     for (int i = 0; i < static_cast<int>(requested.size()); ++i) {
         const int lid = requested[static_cast<std::size_t>(i)];
