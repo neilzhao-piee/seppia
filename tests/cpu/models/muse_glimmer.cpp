@@ -485,6 +485,7 @@ void test_verbatim_chat_template_and_prompt_metadata() {
 
     const text::ChatFormat fmt = test::make_muse_glimmer_chat_format();
     SEPPIA_TEST_EQ(fmt.dialect().name, std::string_view("muse_glimmer"));
+    SEPPIA_TEST_EQ(fmt.dialect().effort_policy, text::EffortPolicy::four_tier_lmhx);
 
     const auto bos_id = fmt.tokenizer().bos_token_id();
     const auto eos_id = fmt.tokenizer().token_id("<|end_of_text|>");
@@ -529,14 +530,43 @@ void test_verbatim_chat_template_and_prompt_metadata() {
              {"xhigh", "Reasoning strength: 512."},
          }}) {
         text::ChatOptions opts = def_opts;
+        opts.enable_thinking = true;
         opts.reasoning_effort = std::string(effort);
         const text::RenderedPrompt rendered = fmt.render(basic_msgs, nullptr, opts);
         SEPPIA_TEST_CHECK(rendered.text.find(strength) != std::string::npos);
+        SEPPIA_TEST_CHECK(rendered.text.ends_with("<|start|>assistant"));
+        SEPPIA_TEST_CHECK(rendered.prefill_ids.empty());
     }
 
     {
+        text::ChatOptions no_think = def_opts;
+        no_think.enable_thinking = false;
+        const text::RenderedPrompt rendered = fmt.render(basic_msgs, nullptr, no_think);
+        SEPPIA_TEST_CHECK(rendered.text.find("Reasoning strength: 8.") != std::string::npos);
+        SEPPIA_TEST_CHECK(rendered.text.ends_with("<|start|>assistant to=user<|message|>"));
+        SEPPIA_TEST_CHECK(rendered.prefill_ids == fmt.no_thinking_prefill());
+        const text::Completion parsed =
+            fmt.parse(fmt.tokenizer().encode("Direct answer.<|eot|>", true), rendered.prefill_ids);
+        SEPPIA_TEST_EQ(parsed.reasoning_content, "");
+        SEPPIA_TEST_EQ(parsed.content, "Direct answer.");
+
+        text::ChatOptions no_think_json = no_think;
+        no_think_json.constrain_json = true;
+        const text::RenderedPrompt rendered_json = fmt.render(basic_msgs, nullptr, no_think_json);
+        SEPPIA_TEST_CHECK(rendered_json.text.find("Reasoning strength: 8.") != std::string::npos);
+        SEPPIA_TEST_CHECK(rendered_json.text.ends_with("<|start|>assistant to=user<|message|>"));
+
+        for (const std::string_view off_effort : {"none", "off"}) {
+            text::ChatOptions off_opts = def_opts;
+            off_opts.reasoning_effort = std::string(off_effort);
+            const text::RenderedPrompt rendered_off = fmt.render(basic_msgs, nullptr, off_opts);
+            SEPPIA_TEST_CHECK(rendered_off.text.find("Reasoning strength: 8.") != std::string::npos);
+            SEPPIA_TEST_CHECK(rendered_off.text.ends_with("<|start|>assistant to=user<|message|>"));
+            SEPPIA_TEST_CHECK(rendered_off.prefill_ids == fmt.no_thinking_prefill());
+        }
+
         text::ChatOptions bad_opts = def_opts;
-        bad_opts.reasoning_effort = "none";
+        bad_opts.reasoning_effort = "bogus";
         SEPPIA_TEST_THROWS(fmt.render(basic_msgs, nullptr, bad_opts), text::ChatError);
     }
 

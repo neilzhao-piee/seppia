@@ -11,7 +11,7 @@ const text::ChatDialect& chat_dialect() noexcept {
     static constexpr text::ChatDialect k_dialect{
         .name = "muse_glimmer",
         .framing = text::ChatFraming::recipient_header,
-        .effort_policy = text::EffortPolicy::passthrough,
+        .effort_policy = text::EffortPolicy::four_tier_lmhx,
         .strip_generation_tags = false,
         .require_template = true,
         .add_generation_prompt = true,

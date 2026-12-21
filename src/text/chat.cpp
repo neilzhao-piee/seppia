@@ -353,6 +353,20 @@ std::string_view three_tier_lhm_effort(const Json& effort, bool thinking) {
     return "high";
 }
 
+std::string_view four_tier_lmhx_effort(const Json& effort, bool thinking) {
+    if (!thinking) return "low";
+    if (effort.is_number()) {
+        const double v = effort.get<double>();
+        return v < 0.25 ? "low" : v < 0.5 ? "medium" : v < 0.8 ? "high" : "xhigh";
+    }
+    if (!effort.is_string()) return "xhigh";
+    const std::string& level = effort.get_ref<const std::string&>();
+    if (level == "none" || level == "minimal" || level == "low") return "low";
+    if (level == "medium") return "medium";
+    if (level == "high") return "high";
+    return "xhigh";
+}
+
 void append_structural(RenderedParts& out, std::string_view suffix) {
     if (suffix.empty()) return;
     out.text.append(suffix);
@@ -781,10 +795,8 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     Json msgs = normalize_messages(messages);
     if (!tools.is_null() && !tools.is_array()) throw ChatError("'tools' must be a list", "tools");
     const ChatDialect& d = data_->dialect;
-    const bool quant_effort = d.effort_policy == EffortPolicy::quantized_four_tier;
-    const bool lhm_effort = d.effort_policy == EffortPolicy::three_tier_lhm;
     const bool effort_off_alias =
-        quant_effort && options.reasoning_effort.is_string() &&
+        d.effort_policy != EffortPolicy::passthrough && options.reasoning_effort.is_string() &&
         uni::py_lower(uni::py_strip(options.reasoning_effort.get_ref<const std::string&>())) ==
             "off";
     const Json effort =
@@ -841,10 +853,6 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     if (const auto eos = data_->tokenizer.eos_token_id()) {
         context["eos_token"] = std::string(data_->tokenizer.token_bytes_view(*eos));
     }
-    context["reasoning_effort"] =
-        (!quant_effort && !lhm_effort && !py::truthy(options.enable_thinking) && effort.is_null())
-            ? Json("none")
-            : effort;
 
     if (!options.response_json_schema.empty()) {
         Json parsed_schema;
@@ -900,15 +908,25 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
 
     RenderedPrompt prompt;
     std::string_view tier_level;
-    if (quant_effort) {
-        tier_level = quantized_effort(effort, py::truthy(options.enable_thinking));
-        context["enable_thinking"] = tier_level != "off";
-        context["reasoning_effort"] = std::string(tier_level);
-    } else if (lhm_effort) {
-        tier_level = three_tier_lhm_effort(effort, py::truthy(options.enable_thinking));
-        context["reasoning_effort"] = std::string(tier_level);
-    } else {
-        context["enable_thinking"] = passthrough_thinking_on;
+    switch (d.effort_policy) {
+        case EffortPolicy::passthrough:
+            context["reasoning_effort"] =
+                (!py::truthy(options.enable_thinking) && effort.is_null()) ? Json("none") : effort;
+            context["enable_thinking"] = passthrough_thinking_on;
+            break;
+        case EffortPolicy::quantized_four_tier:
+            tier_level = quantized_effort(effort, py::truthy(options.enable_thinking));
+            context["enable_thinking"] = tier_level != "off";
+            context["reasoning_effort"] = std::string(tier_level);
+            break;
+        case EffortPolicy::three_tier_lhm:
+            tier_level = three_tier_lhm_effort(effort, py::truthy(options.enable_thinking));
+            context["reasoning_effort"] = std::string(tier_level);
+            break;
+        case EffortPolicy::four_tier_lmhx:
+            tier_level = four_tier_lmhx_effort(effort, py::truthy(options.enable_thinking));
+            context["reasoning_effort"] = std::string(tier_level);
+            break;
     }
     RenderedParts rendered;
     try {
@@ -920,7 +938,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     switch (data_->framing()) {
         case ChatFraming::inline_tags:
             if (data_->think_open_id >= 0 && data_->think_close_id >= 0) {
-                if (lhm_effort) {
+                if (d.effort_policy == EffortPolicy::three_tier_lhm) {
                     if (!passthrough_thinking_on) {
                         bool has_assistant_prefix = false;
                         if (const auto& rendered_msgs = context["messages"];
@@ -943,7 +961,9 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
                     }
                 } else {
                     const bool thinking_off =
-                        quant_effort ? (tier_level == "off") : !passthrough_thinking_on;
+                        d.effort_policy == EffortPolicy::quantized_four_tier
+                            ? (tier_level == "off")
+                            : !passthrough_thinking_on;
                     prompt.prefill_ids = thinking_off ? no_thinking_prefill()
                                                       : std::vector<int32_t>{data_->think_open_id};
                 }
@@ -957,21 +977,37 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
                 appended_gen_prompt = true;
             }
             break;
-        case ChatFraming::recipient_header:
+        case ChatFraming::recipient_header: {
+            const auto needs_recipient_space = [&]() noexcept {
+                if (rendered.text.empty() || d.recipient_prefix.empty() ||
+                    d.recipient_prefix.front() != ' ') {
+                    return false;
+                }
+                const unsigned char tail = static_cast<unsigned char>(rendered.text.back());
+                return (tail >= 'a' && tail <= 'z') || (tail >= 'A' && tail <= 'Z') ||
+                       (tail >= '0' && tail <= '9') || tail == '_';
+            };
             if (options.constrain_json && !d.structured_output_header.empty() &&
                 !passthrough_thinking_on) {
+                if (needs_recipient_space() && d.structured_output_header.front() != ' ') {
+                    append_structural(rendered, " ");
+                }
                 append_structural(rendered, d.structured_output_header);
                 prompt.prefill_ids = data_->structured_trigger_sequence;
                 appended_gen_prompt = true;
             } else if (!passthrough_thinking_on && !options.force_tool_call && !has_tools &&
                        !data_->trigger_sequence.empty()) {
-                append_structural(rendered, detail::lstrip_ascii_spaces(d.recipient_prefix));
+                append_structural(rendered,
+                                  needs_recipient_space()
+                                      ? d.recipient_prefix
+                                      : detail::lstrip_ascii_spaces(d.recipient_prefix));
                 append_structural(rendered, d.text_channel);
                 append_structural(rendered, d.message_sep);
                 prompt.prefill_ids = no_thinking_prefill();
                 appended_gen_prompt = true;
             }
             break;
+        }
     }
     if (needs_part_isolation(rendered, *data_->added_index)) {
         std::vector<TextPart> spans;

@@ -638,8 +638,7 @@ mx_gemv_narrow_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
     }
 }
 
-template <DenseFormat k_fmt, l2::Evict E, bool k_pair, bool SplitKOut, int k_m_tiles, int k_mw,
-          bool k_has_row_map>
+template <DenseFormat k_fmt, l2::Evict E, bool k_pair, bool SplitKOut, int k_m_tiles, int k_mw>
 __global__ void __launch_bounds__(128, (k_m_tiles == 8) ? 2 : 4)
 mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                      const uint8_t* __restrict__ w0, const void* __restrict__ s0, float gs0,
@@ -649,9 +648,7 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                      uint32_t zero_opaque, DenseEpilogue epi) {
     static_assert(k_m_tiles == 1 || k_m_tiles == 2 || k_m_tiles == 4 || k_m_tiles == 8);
     static_assert(k_mw == 1 || (k_mw == 2 && !k_pair && k_m_tiles <= 2));
-    static_assert(!k_has_row_map || !k_pair);
     constexpr bool k_is_nvfp4 = (k_fmt == DenseFormat::nvfp4);
-    constexpr bool k_prefetch_scales = k_is_nvfp4 && (k_m_tiles == 1);
     constexpr int k_warps = 4;
     constexpr int k_tile_k = 64;
     constexpr int k_group_k = k_warps * k_tile_k;
@@ -693,7 +690,7 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
     const std::size_t row_bytes =
         k_is_nvfp4 ? (static_cast<std::size_t>(cols) >> 1) : static_cast<std::size_t>(cols);
 
-    const uint8_t* loader_w[k_has_row_map ? k_mw : 1][k_iters_per_tile];
+    const uint8_t* loader_w[k_mw][k_iters_per_tile];
     bool loader_valid[k_mw][k_iters_per_tile];
     int loader_row[k_iters_per_tile];
     int loader_chunk[k_iters_per_tile];
@@ -709,13 +706,8 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
             const bool is_up = k_pair && (lr >= 8);
             const int r = row0 + (k_pair ? (lr & 7) : (mw_i * 16 + lr));
             loader_valid[mw_i][it] = (r < rows);
-            if constexpr (k_has_row_map) {
-                const int sr = loader_valid[mw_i][it] ? row_map[r] : 0;
-                loader_w[mw_i][it] = (is_up ? w1 : w0) + static_cast<std::size_t>(sr) * row_bytes;
-            } else if (mw_i == 0) {
-                const int sr = loader_valid[0][it] ? r : 0;
-                loader_w[0][it] = (is_up ? w1 : w0) + static_cast<std::size_t>(sr) * row_bytes;
-            }
+            const int sr = loader_valid[mw_i][it] ? (row_map ? row_map[r] : r) : 0;
+            loader_w[mw_i][it] = (is_up ? w1 : w0) + static_cast<std::size_t>(sr) * row_bytes;
         }
     }
 
@@ -732,13 +724,7 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                 const int chunk = loader_chunk[it];
                 const int swz = chunk ^ (lr & 7);
                 void* dst = &code_sm[mw_i * 16 + lr][swz * 16];
-                const uint8_t* row_ptr = nullptr;
-                if constexpr (k_has_row_map) {
-                    row_ptr = loader_w[mw_i][it];
-                } else {
-                    row_ptr = loader_w[0][it] + static_cast<std::size_t>(mw_i * 16) * row_bytes;
-                }
-                const void* src = row_ptr + group_byte_off + chunk * 16;
+                const void* src = loader_w[mw_i][it] + group_byte_off + chunk * 16;
                 if (loader_valid[mw_i][it]) {
                     l2::cp_async16<E>(dst, src, wpol);
                 } else {
@@ -762,32 +748,20 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
         }
     };
 
-    const int base_out_r0 = row0 + gid;
-    int r0_map[k_has_row_map ? k_mw : 1];
-    int r1_map[k_has_row_map ? k_mw : 1];
-    if constexpr (k_has_row_map) {
+    int r0_idx[k_mw];
+    int r1_idx[k_mw];
+    bool r0_ok[k_mw];
+    bool r1_ok[k_mw];
 #pragma unroll
-        for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
-            const int out_r0 = base_out_r0 + mw_i * 16;
-            const int out_r1 = out_r0 + 8;
-            r0_map[mw_i] = (out_r0 < rows) ? row_map[out_r0] : out_r0;
-            r1_map[mw_i] = (out_r1 < rows) ? row_map[out_r1] : out_r1;
-        }
+    for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
+        const int tile_row0 = k_pair ? row0 : (row0 + mw_i * 16);
+        const int out_r0 = tile_row0 + gid;
+        const int out_r1 = k_pair ? (tile_row0 + gid) : (tile_row0 + gid + 8);
+        r0_ok[mw_i] = (out_r0 < rows);
+        r1_ok[mw_i] = (out_r1 < rows);
+        r0_idx[mw_i] = (r0_ok[mw_i] && row_map) ? row_map[out_r0] : out_r0;
+        r1_idx[mw_i] = (r1_ok[mw_i] && row_map) ? row_map[out_r1] : out_r1;
     }
-    auto out_r0_of = [&](int mw_i) -> int {
-        return k_pair ? base_out_r0 : (base_out_r0 + mw_i * 16);
-    };
-    auto out_r1_of = [&](int mw_i) -> int {
-        return k_pair ? base_out_r0 : (base_out_r0 + mw_i * 16 + 8);
-    };
-    auto sc_r0_of = [&](int mw_i) -> int {
-        if constexpr (k_has_row_map) return r0_map[mw_i];
-        else return out_r0_of(mw_i);
-    };
-    auto sc_r1_of = [&](int mw_i) -> int {
-        if constexpr (k_has_row_map) return r1_map[mw_i];
-        else return out_r1_of(mw_i);
-    };
     const void* const sc0_base = s0;
     const void* const sc1_base = k_pair ? s1 : s0;
 
@@ -801,16 +775,16 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
         const int blk0 = (group_k0 + warp_k0) >> 4;
 #pragma unroll
         for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
-            if (out_r0_of(mw_i) < rows) {
+            if (r0_ok[mw_i]) {
                 const auto* sc = static_cast<const uint8_t*>(sc0_base) +
-                                 static_cast<std::size_t>(sc_r0_of(mw_i)) * n_blks + blk0;
+                                 static_cast<std::size_t>(r0_idx[mw_i]) * n_blks + blk0;
                 sc0_out[mw_i] = l2::ld_stream_u32<E>(sc, wpol);
             } else {
                 sc0_out[mw_i] = 0u;
             }
-            if (out_r1_of(mw_i) < rows) {
+            if (r1_ok[mw_i]) {
                 const auto* sc = static_cast<const uint8_t*>(sc1_base) +
-                                 static_cast<std::size_t>(sc_r1_of(mw_i)) * n_blks + blk0;
+                                 static_cast<std::size_t>(r1_idx[mw_i]) * n_blks + blk0;
                 sc1_out[mw_i] = l2::ld_stream_u32<E>(sc, wpol);
             } else {
                 sc1_out[mw_i] = 0u;
@@ -825,7 +799,8 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
         dst[3] = fmaf(t[3], sb, dst[3]);
     };
     auto multiply_group = [&](int code_stage, int act_stage, int group_k0,
-                              const uint32_t* sc0_pre, const uint32_t* sc1_pre) {
+                              const uint32_t (&sc0_pack)[k_mw],
+                              const uint32_t (&sc1_pack)[k_mw]) {
         const auto& code_sm = shared.staging.codes[code_stage];
         const auto& act_sm = shared.staging.acts[act_stage];
         auto load_b_tile = [&](int mt, int k_step, uint32_t (&b)[2]) {
@@ -834,19 +809,9 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                                          shared_col_swizzle_64(tok, k_step * 16 + b_k_off)]);
         };
         if constexpr (k_is_nvfp4) {
-            uint32_t sc0_local[k_mw];
-            uint32_t sc1_local[k_mw];
-            if constexpr (k_prefetch_scales) {
-#pragma unroll
-                for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
-                    sc0_local[mw_i] = sc0_pre[mw_i];
-                    sc1_local[mw_i] = sc1_pre[mw_i];
-                }
-            } else {
-                load_nvfp4_scales(group_k0, sc0_local, sc1_local);
-            }
             const int warp_byte_k0 = warp * 32;
-            auto run_nvfp4_kstep = [&](int k_step) {
+#pragma unroll
+            for (int k_step = 0; k_step < 4; ++k_step) {
                 const int byte_base = warp_byte_k0 + k_step * 8;
                 const int swz_off = (((byte_base >> 4) ^ (gid & 7)) * 16) + (byte_base & 15) + lid;
                 uint32_t b_cache[k_mw == 2 ? k_m_tiles : 1][2];
@@ -868,9 +833,9 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                     nvfp4::bf16x2_from_e2m1x4(packed, bf2);
                     const uint32_t a[4] = {bf2[0], bf2[2], bf2[1], bf2[3]};
                     const float sa =
-                        fp8x::e4m3_pos_to_f32((sc0_local[mw_i] >> (k_step * 8)) & 0x7Fu);
+                        fp8x::e4m3_pos_to_f32((sc0_pack[mw_i] >> (k_step * 8)) & 0x7Fu);
                     const float sb =
-                        fp8x::e4m3_pos_to_f32((sc1_local[mw_i] >> (k_step * 8)) & 0x7Fu);
+                        fp8x::e4m3_pos_to_f32((sc1_pack[mw_i] >> (k_step * 8)) & 0x7Fu);
 #pragma unroll
                     for (int mt = 0; mt < k_m_tiles; ++mt) {
                         if (mt * 8 < active_m) {
@@ -887,25 +852,16 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                         }
                     }
                 }
-            };
-            if constexpr (k_mw == 2 && k_m_tiles == 2) {
-#pragma unroll 1
-                for (int k_step = 0; k_step < 4; ++k_step) run_nvfp4_kstep(k_step);
-            } else {
-#pragma unroll
-                for (int k_step = 0; k_step < 4; ++k_step) run_nvfp4_kstep(k_step);
             }
         } else {
-            (void)sc0_pre;
-            (void)sc1_pre;
             const int blk0 = (group_k0 + warp_k0) >> 5;
             float s0_0[k_mw], s0_1[k_mw], s1_0[k_mw], s1_1[k_mw];
 #pragma unroll
             for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
-                load_block_scale_pair<k_fmt>(sc0_base, sc_r0_of(mw_i), out_r0_of(mw_i) < rows,
-                                             n_blks, n_k128, blk0, s0_0[mw_i], s0_1[mw_i]);
-                load_block_scale_pair<k_fmt>(sc1_base, sc_r1_of(mw_i), out_r1_of(mw_i) < rows,
-                                             n_blks, n_k128, blk0, s1_0[mw_i], s1_1[mw_i]);
+                load_block_scale_pair<k_fmt>(sc0_base, r0_idx[mw_i], r0_ok[mw_i], n_blks, n_k128,
+                                             blk0, s0_0[mw_i], s0_1[mw_i]);
+                load_block_scale_pair<k_fmt>(sc1_base, r1_idx[mw_i], r1_ok[mw_i], n_blks, n_k128,
+                                             blk0, s1_0[mw_i], s1_1[mw_i]);
             }
             auto load_pair = [&](int r, int c) -> uint32_t {
                 const int off = (((warp_k0 + c) >> 4) ^ (r & 7)) * 16 + (c & 15);
@@ -966,12 +922,12 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
     pdl_wait_fenced(zero_opaque);
     pdl_launch_dependents();
 
-    uint32_t sc0_cur[k_prefetch_scales ? k_mw : 1] = {};
-    uint32_t sc1_cur[k_prefetch_scales ? k_mw : 1] = {};
+    uint32_t sc0_cur[k_mw] = {};
+    uint32_t sc1_cur[k_mw] = {};
     if (g_beg < g_end) {
         stage_acts(0, g_beg * k_group_k);
         cp_async_commit();
-        if constexpr (k_prefetch_scales) load_nvfp4_scales(g_beg * k_group_k, sc0_cur, sc1_cur);
+        if constexpr (k_is_nvfp4) load_nvfp4_scales(g_beg * k_group_k, sc0_cur, sc1_cur);
     }
 
     const int n_groups = g_end - g_beg;
@@ -981,8 +937,8 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
         __syncthreads();
         const int cur_stage = gi & 1;
         const int cur_k0 = (g_beg + gi) * k_group_k;
-        uint32_t sc0_next[k_prefetch_scales ? k_mw : 1] = {};
-        uint32_t sc1_next[k_prefetch_scales ? k_mw : 1] = {};
+        uint32_t sc0_next[k_mw] = {};
+        uint32_t sc1_next[k_mw] = {};
         if constexpr (k_act_stages == 2) {
             if (gi + 1 < n_groups) {
                 const int next_stage = cur_stage ^ 1;
@@ -990,14 +946,14 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                 stage_codes(next_stage, next_k0);
                 stage_acts(next_stage, next_k0);
                 cp_async_commit();
-                if constexpr (k_prefetch_scales) load_nvfp4_scales(next_k0, sc0_next, sc1_next);
+                if constexpr (k_is_nvfp4) load_nvfp4_scales(next_k0, sc0_next, sc1_next);
             }
             multiply_group(cur_stage, cur_stage, cur_k0, sc0_cur, sc1_cur);
         } else {
             if (gi + 1 < n_groups) {
                 const int next_k0 = (g_beg + gi + 1) * k_group_k;
                 stage_codes(cur_stage ^ 1, next_k0);
-                if constexpr (k_prefetch_scales) load_nvfp4_scales(next_k0, sc0_next, sc1_next);
+                if constexpr (k_is_nvfp4) load_nvfp4_scales(next_k0, sc0_next, sc1_next);
             }
             multiply_group(cur_stage, 0, cur_k0, sc0_cur, sc1_cur);
             if (gi + 1 < n_groups) {
@@ -1006,7 +962,7 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                 cp_async_commit();
             }
         }
-        if constexpr (k_prefetch_scales) {
+        if constexpr (k_is_nvfp4) {
 #pragma unroll
             for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
                 sc0_cur[mw_i] = sc0_next[mw_i];
@@ -1040,8 +996,8 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
 
 #pragma unroll
     for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
-        const int out_r0 = out_r0_of(mw_i);
-        const int out_r1 = out_r1_of(mw_i);
+        const int out_r0 = (k_pair ? row0 : (row0 + mw_i * 16)) + gid;
+        const int out_r1 = out_r0 + 8;
 #pragma unroll
         for (int mt = 0; mt < k_m_tiles; ++mt) {
             if (mt * 8 >= active_m) continue;
@@ -1069,7 +1025,7 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                 dst_tile[static_cast<std::size_t>(tok0 + 1) * k_tile_rows + r_base + gid + 8] =
                     s3_v;
             } else if constexpr (k_pair) {
-                if (out_r0 < rows) {
+                if (r0_ok[0]) {
                     if (tok0 < active_m) {
                         out_bf16[static_cast<std::size_t>(tok0) * rows + out_r0] =
                             swiglu_bf16_from_f32(s0_v, s2_v);
@@ -1083,8 +1039,8 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                 auto emit_tok = [&](int t, float v0, float v1) {
                     if (t >= active_m) return;
                     const std::size_t base = static_cast<std::size_t>(t) * rows;
-                    if (out_r0 < rows) store_mx_bf16(out_bf16, base + out_r0, v0, epi);
-                    if (out_r1 < rows) store_mx_bf16(out_bf16, base + out_r1, v1, epi);
+                    if (r0_ok[mw_i]) store_mx_bf16(out_bf16, base + out_r0, v0, epi);
+                    if (r1_ok[mw_i]) store_mx_bf16(out_bf16, base + out_r1, v1, epi);
                 };
                 emit_tok(tok0, s0_v, s2_v);
                 emit_tok(tok0 + 1, s1_v, s3_v);
@@ -1692,9 +1648,8 @@ struct MxLaunchArgs {
     cudaStream_t stream = nullptr;
 };
 
-template <DenseFormat k_fmt, l2::Evict E, bool k_pair, int k_m_tiles, int k_mw,
-          bool k_has_row_map>
-void launch_mx_ksplit_typed(const MxLaunchArgs& a) {
+template <DenseFormat k_fmt, l2::Evict E, bool k_pair, int k_m_tiles, int k_mw>
+void launch_mx_ksplit_cfg(const MxLaunchArgs& a) {
     const auto* x = static_cast<const __nv_bfloat16*>(a.x_bf16);
     const auto* w0 = static_cast<const uint8_t*>(a.w0->data);
     const auto* w1 = a.w1 ? static_cast<const uint8_t*>(a.w1->data) : nullptr;
@@ -1710,31 +1665,20 @@ void launch_mx_ksplit_typed(const MxLaunchArgs& a) {
     if (sk > 1) {
         auto* partial = static_cast<float*>(a.ws.scratch);
         const dim3 grid(static_cast<unsigned>(ks.row_ctas), static_cast<unsigned>(sk), 1u);
-        CUDA_CHECK(pdl_launch(
-            mx_ksplit_mma_kernel<k_fmt, E, k_pair, true, k_m_tiles, k_mw, k_has_row_map>, grid,
-            dim3(128), 0, a.stream, a.use_pdl, x, a.m, w0, a.w0->scales, a.w0->global_scale, w1,
-            s1, gs1, a.w0->row_map, a.w0->rows, a.w0->cols, partial, a.out, 0u, a.epi));
+        CUDA_CHECK(pdl_launch(mx_ksplit_mma_kernel<k_fmt, E, k_pair, true, k_m_tiles, k_mw>, grid,
+                              dim3(128), 0, a.stream, a.use_pdl, x, a.m, w0, a.w0->scales,
+                              a.w0->global_scale, w1, s1, gs1, a.w0->row_map, a.w0->rows,
+                              a.w0->cols, partial, a.out, 0u, a.epi));
         CUDA_CHECK(pdl_launch(mx_splitk_reduce_kernel<k_pair, k_mw>,
                               dim3(static_cast<unsigned>(ks.row_ctas)), dim3(128), 0, a.stream,
                               a.use_pdl, partial, sk, a.w0->rows, a.m, a.out, a.epi));
         return;
     }
-    CUDA_CHECK(pdl_launch(
-        mx_ksplit_mma_kernel<k_fmt, E, k_pair, false, k_m_tiles, k_mw, k_has_row_map>,
-        dim3(static_cast<unsigned>(ks.row_ctas)), dim3(128), 0, a.stream, a.use_pdl, x, a.m, w0,
-        a.w0->scales, a.w0->global_scale, w1, s1, gs1, a.w0->row_map, a.w0->rows, a.w0->cols,
-        static_cast<float*>(nullptr), a.out, 0u, a.epi));
-}
-
-template <DenseFormat k_fmt, l2::Evict E, bool k_pair, int k_m_tiles, int k_mw>
-void launch_mx_ksplit_cfg(const MxLaunchArgs& a) {
-    if constexpr (!k_pair) {
-        if (a.w0->row_map != nullptr) {
-            launch_mx_ksplit_typed<k_fmt, E, false, k_m_tiles, k_mw, true>(a);
-            return;
-        }
-    }
-    launch_mx_ksplit_typed<k_fmt, E, k_pair, k_m_tiles, k_mw, false>(a);
+    CUDA_CHECK(pdl_launch(mx_ksplit_mma_kernel<k_fmt, E, k_pair, false, k_m_tiles, k_mw>,
+                          dim3(static_cast<unsigned>(ks.row_ctas)), dim3(128), 0, a.stream,
+                          a.use_pdl, x, a.m, w0, a.w0->scales, a.w0->global_scale, w1, s1, gs1,
+                          a.w0->row_map, a.w0->rows, a.w0->cols, static_cast<float*>(nullptr),
+                          a.out, 0u, a.epi));
 }
 
 template <DenseFormat k_fmt, l2::Evict E, bool k_pair>

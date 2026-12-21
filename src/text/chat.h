@@ -36,6 +36,7 @@ enum class EffortPolicy : uint8_t {
     passthrough = 0,
     quantized_four_tier,
     three_tier_lhm,
+    four_tier_lmhx,
 };
 
 enum class ToolFraming : uint8_t {
