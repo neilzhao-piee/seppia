@@ -900,7 +900,7 @@ void test_recipient_turn_open_and_no_thinking_prefill() {
 
     const text::ChatFormat byte_fmt = test::make_muse_glimmer_chat_format();
     const text::ChatFormat bpe_fmt =
-        make_bpe_recipient_format(mg::chat_dialect(), test::k_muse_glimmer_chat_template);
+        make_bpe_recipient_format(mg::chat_dialect(), test::muse_glimmer_chat_template());
 
     for (const text::ChatFormat* fmt_ptr : {&byte_fmt, &bpe_fmt}) {
         const text::ChatFormat& fmt = *fmt_ptr;

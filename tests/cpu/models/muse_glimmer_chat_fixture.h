@@ -20,7 +20,8 @@ inline constexpr std::array<std::string_view, 15> k_muse_glimmer_specials = {
     "<|video|>",         "<|patch|>",       "<|mask|>",
 };
 
-inline constexpr std::string_view k_muse_glimmer_chat_template = R"mg_jinja({%- set tools = tools | default(none) -%}
+inline constexpr std::array<std::string_view, 2> k_muse_glimmer_chat_template_parts = {
+    R"mg_jinja({%- set tools = tools | default(none) -%}
 {%- set add_generation_prompt = add_generation_prompt | default(false) -%}
 {%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
 {%- set cutoff_date = cutoff_date | default('2026-02-28') -%}
@@ -174,7 +175,8 @@ inline constexpr std::string_view k_muse_glimmer_chat_template = R"mg_jinja({%- 
     {{- '</atem:invoke>\n</atem:function_calls>\n\n' -}}
     {{- 'Tool Use Constraints:\n' -}}
     {{- 'You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.' -}}
-{%- endmacro -%}
+{%- endmacro -%})mg_jinja",
+    R"mg_jinja(
 
 {%- macro render_valid_recipients(tools) -%}
     {%- set rns = namespace(recipients=[]) -%}
@@ -310,7 +312,16 @@ inline constexpr std::string_view k_muse_glimmer_chat_template = R"mg_jinja({%- 
 {%- if add_generation_prompt -%}
     {{- '<|start|>assistant' -}}
 {%- endif -%}
-)mg_jinja";
+)mg_jinja",
+};
+
+inline std::string muse_glimmer_chat_template() {
+    std::string out;
+    out.reserve(k_muse_glimmer_chat_template_parts[0].size() +
+                k_muse_glimmer_chat_template_parts[1].size());
+    for (const std::string_view part : k_muse_glimmer_chat_template_parts) out.append(part);
+    return out;
+}
 
 inline std::string base64_encode_byte(unsigned char b) {
     static constexpr char k_b64[] =
@@ -346,7 +357,7 @@ inline text::ChatFormat make_muse_glimmer_chat_format() {
     };
     text::Tokenizer tok = text::Tokenizer::from_tiktoken(tiktoken, cfg.dump());
     return text::ChatFormat::from_parts(std::move(tok),
-                                        std::string(k_muse_glimmer_chat_template),
+                                        muse_glimmer_chat_template(),
                                         models::muse_glimmer::chat_dialect());
 }
 
