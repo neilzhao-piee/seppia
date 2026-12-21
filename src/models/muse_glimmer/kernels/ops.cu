@@ -235,6 +235,98 @@ __device__ __forceinline__ float block_reduce_sum_256(float v) {
     return s_total;
 }
 
+__device__ __forceinline__ float block_reduce_sum_512(float v) {
+    __shared__ float s_warp[16];
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+    }
+    if (lane == 0) s_warp[warp] = v;
+    __syncthreads();
+    float total = (static_cast<int>(threadIdx.x) < 16) ? s_warp[lane] : 0.0f;
+    if (warp == 0) {
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            total += __shfl_down_sync(0xFFFFFFFFu, total, off);
+        }
+    }
+    __shared__ float s_total;
+    if (threadIdx.x == 0) s_total = total;
+    __syncthreads();
+    return s_total;
+}
+
+__global__ void __launch_bounds__(512, 2)
+post_norm_add_pre_norm_bf16_kernel(const __nv_bfloat16* __restrict__ sub_in,
+                                   __nv_bfloat16* __restrict__ res_io,
+                                   __nv_bfloat16* __restrict__ next_out,
+                                   const float* __restrict__ post_w, float post_eps,
+                                   const float* __restrict__ pre_w, float pre_eps, int rows,
+                                   int hidden) {
+    __shared__ __align__(16) uint16_t s_row[8192];
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int vecs = hidden >> 2;
+    const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(hidden);
+    const auto* const sub_v = reinterpret_cast<const uint2*>(sub_in + row_off);
+    auto* const res_v = reinterpret_cast<uint2*>(res_io + row_off);
+    auto* const out_v = reinterpret_cast<uint2*>(next_out + row_off);
+    auto* const sm_v = reinterpret_cast<uint2*>(s_row);
+    const auto* const pw4 = reinterpret_cast<const float4*>(post_w);
+    const auto* const nw4 = reinterpret_cast<const float4*>(pre_w);
+
+    float sq_post = 0.0f;
+    for (int i = tid; i < vecs; i += 512) {
+        const uint2 v = sub_v[i];
+        sm_v[i] = v;
+        const float2 fa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+        const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+        sq_post = fmaf(fa.x, fa.x, fmaf(fa.y, fa.y, fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, sq_post))));
+    }
+    const float inv_post =
+        rsqrtf(block_reduce_sum_512(sq_post) / static_cast<float>(hidden) + post_eps);
+
+    float sq_pre = 0.0f;
+    for (int i = tid; i < vecs; i += 512) {
+        const uint2 sv = sm_v[i];
+        const uint2 rv = res_v[i];
+        const float2 s0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.x));
+        const float2 s1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sv.y));
+        const float2 r0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.x));
+        const float2 r1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.y));
+        const float4 w = (pw4 != nullptr) ? __ldg(pw4 + i) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        const float n0 = __bfloat162float(__float2bfloat16_rn(s0.x * inv_post * w.x));
+        const float n1 = __bfloat162float(__float2bfloat16_rn(s0.y * inv_post * w.y));
+        const float n2 = __bfloat162float(__float2bfloat16_rn(s1.x * inv_post * w.z));
+        const float n3 = __bfloat162float(__float2bfloat16_rn(s1.y * inv_post * w.w));
+        const __nv_bfloat162 out0 = __floats2bfloat162_rn(r0.x + n0, r0.y + n1);
+        const __nv_bfloat162 out1 = __floats2bfloat162_rn(r1.x + n2, r1.y + n3);
+        const uint2 packed = make_uint2(*reinterpret_cast<const uint32_t*>(&out0),
+                                        *reinterpret_cast<const uint32_t*>(&out1));
+        res_v[i] = packed;
+        sm_v[i] = packed;
+        const float2 f0 = __bfloat1622float2(out0);
+        const float2 f1 = __bfloat1622float2(out1);
+        sq_pre = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq_pre))));
+    }
+    const float inv_pre =
+        rsqrtf(block_reduce_sum_512(sq_pre) / static_cast<float>(hidden) + pre_eps);
+
+    for (int i = tid; i < vecs; i += 512) {
+        const uint2 rv = sm_v[i];
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.y));
+        const float4 w = (nw4 != nullptr) ? __ldg(nw4 + i) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        const __nv_bfloat162 o0 = __floats2bfloat162_rn(f0.x * inv_pre * w.x, f0.y * inv_pre * w.y);
+        const __nv_bfloat162 o1 = __floats2bfloat162_rn(f1.x * inv_pre * w.z, f1.y * inv_pre * w.w);
+        out_v[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&o0),
+                              *reinterpret_cast<const uint32_t*>(&o1));
+    }
+}
+
 __global__ void __launch_bounds__(256)
 apply_edit_bf16_kernel(__nv_bfloat16* __restrict__ x, int rows, int hidden, edit::Visit visit) {
     const int row = static_cast<int>(blockIdx.x);
@@ -401,6 +493,23 @@ void apply_edit_bf16(void* x_bf16, int rows, int hidden, const edit::Visit& visi
     apply_edit_bf16_kernel<<<static_cast<unsigned>(rows), 256, 0,
                              static_cast<cudaStream_t>(stream)>>>(
         static_cast<__nv_bfloat16*>(x_bf16), rows, hidden, visit);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void post_norm_add_pre_norm_bf16(const void* sub_bf16, void* residual_io_bf16,
+                                 void* next_norm_out_bf16, const float* post_w, float post_eps,
+                                 const float* pre_w, float pre_eps, int rows, int hidden,
+                                 Stream stream) {
+    if (rows <= 0 || hidden <= 0) return;
+    SEPPIA_CHECK(sub_bf16 != nullptr && residual_io_bf16 != nullptr && next_norm_out_bf16 != nullptr,
+                 "muse_glimmer::post_norm_add_pre_norm_bf16: null pointer");
+    SEPPIA_CHECK(hidden <= 8192 && (hidden & 3) == 0,
+                 "muse_glimmer::post_norm_add_pre_norm_bf16: invalid hidden");
+    post_norm_add_pre_norm_bf16_kernel<<<static_cast<unsigned>(rows), 512, 0,
+                                         static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(sub_bf16), static_cast<__nv_bfloat16*>(residual_io_bf16),
+        static_cast<__nv_bfloat16*>(next_norm_out_bf16), post_w, post_eps, pre_w, pre_eps, rows,
+        hidden);
     CUDA_CHECK(cudaGetLastError());
 }
 

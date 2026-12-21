@@ -104,9 +104,9 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
 
     int pos = start_pos;
     int32_t anchor = first_tok;
-    std::array<int32_t, k_max_decode_m> batch_toks{};
-    std::array<int32_t, k_max_decode_m> draft_host{};
-    std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
+    std::array<int32_t, k_max_step_rows> batch_toks{};
+    std::array<int32_t, k_max_step_rows> draft_host{};
+    std::array<int32_t, k_max_step_rows> wide_probe{};
     int32_t host_count_tmp = 0;
     draft::SpecPolicy* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
     draft::DraftPolicy draft_policy(false);
@@ -188,11 +188,34 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                                  : std::min(max_verify - 1, kernels::head::k_fast_max_rows - 1);
 
         if (max_draft > 0 && fast_greedy_eligible) {
-            const int wide_k = drafter.wide_draft_tokens(wide_probe, sampling.temperature);
-            if (wide_k >= 8) {
-                k_draft = std::min(wide_k, max_verify - 1);
-                std::copy_n(wide_probe.data(), k_draft, draft_host.data());
-                used_wide_suffix = true;
+            const bool nvfp4_no_fp4_tc =
+                cfg_.facts.cc() < 120 && !weights_->blocks.empty() &&
+                weights_->blocks[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
+            const int max_wide_rows = nvfp4_no_fp4_tc ? k_max_decode_m : k_max_step_rows;
+            if (max_wide_rows > k_max_decode_m) {
+                constexpr int k_min_wide_draft_tokens = 15;
+                const WideVerifyPolicy wide_policy{
+                    .max_decode_m = k_max_decode_m,
+                    .min_wide_draft_tokens = k_min_wide_draft_tokens,
+                    .max_wide_draft_tokens = max_wide_rows - 1,
+                    .allow_sampled = false,
+                };
+                const int wide_k = wide_policy.plan(drafter, wide_probe, max_wide_rows, rem_ctx,
+                                                    rem_gen, sampling.temperature, constraint);
+                if (wide_k >= k_min_wide_draft_tokens) {
+                    k_draft = wide_k;
+                    std::copy_n(wide_probe.data(), k_draft, draft_host.data());
+                    used_wide_suffix = true;
+                    perf::state().record_wide_suffix(true);
+                }
+            } else {
+                const int wide_k = drafter.wide_draft_tokens(wide_probe, sampling.temperature);
+                if (wide_k >= 8) {
+                    k_draft = std::min(wide_k, max_verify - 1);
+                    std::copy_n(wide_probe.data(), k_draft, draft_host.data());
+                    used_wide_suffix = true;
+                    perf::state().record_wide_suffix(true);
+                }
             }
         }
 
@@ -354,7 +377,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 cuda::sync_download(s);
                 bonus_tok = *st.host_out_token_pinned;
             } else if (m > kernels::head::k_fast_max_rows) {
-                CUDA_CHECK(cudaMemcpyAsync(st.host_tree_emitted_pinned, st.dev_argmax,
+                CUDA_CHECK(cudaMemcpyAsync(st.host_out_token_pinned, st.dev_argmax,
                                            static_cast<std::size_t>(m) * sizeof(int32_t),
                                            cudaMemcpyDeviceToHost, s));
                 if (used_device_handoff) {
@@ -372,11 +395,11 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 }
                 accepted_drafts = 0;
                 while (accepted_drafts < k_draft &&
-                       st.host_tree_emitted_pinned[accepted_drafts] ==
+                       st.host_out_token_pinned[accepted_drafts] ==
                            draft_host[static_cast<std::size_t>(accepted_drafts)]) {
                     ++accepted_drafts;
                 }
-                bonus_tok = st.host_tree_emitted_pinned[accepted_drafts];
+                bonus_tok = st.host_out_token_pinned[accepted_drafts];
             } else if (used_device_handoff) {
                 draft::Proposal ver_prop{};
                 ver_prop.tokens_dev = prop.tokens_dev;
@@ -451,7 +474,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         validate_sampled_token(bonus_tok, vocab);
         const int committed = accepted_drafts + 1;
 
-        std::array<int32_t, k_max_decode_m> emitted{};
+        std::array<int32_t, k_max_step_rows> emitted{};
         for (int i = 0; i < accepted_drafts; ++i) {
             emitted[static_cast<std::size_t>(i)] = draft_host[static_cast<std::size_t>(i)];
         }

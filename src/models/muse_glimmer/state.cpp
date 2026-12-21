@@ -346,7 +346,7 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         const int bl_rows =
             st.max_slots > 1
                 ? std::clamp(std::max({st.max_slots, max_verify_rows, k_max_decode_m}),
-                             k_max_decode_m, k_max_step_rows)
+                             k_max_decode_m, k_max_spec_verify_rows)
                 : k_max_decode_m;
         const std::size_t blog_off = model::bump_offset(
             mb, static_cast<std::size_t>(bl_rows) * static_cast<std::size_t>(model_.vocab_size) *
@@ -514,7 +514,8 @@ BatchSpec Runtime::batch_spec() const noexcept {
     const int reported_max_slots = st.batch_pool_initialized ? st.max_slots : 32;
     const int reported_ckpt_slots = st.batch_pool_initialized ? st.checkpoint_slots : 16;
     const int reported_verify_rows =
-        st.batch_pool_initialized ? std::min(st.batch_logits_rows, k_max_step_rows) : k_max_step_rows;
+        st.batch_pool_initialized ? std::min(st.batch_logits_rows, k_max_spec_verify_rows)
+                                  : k_max_spec_verify_rows;
     return BatchSpec{
         .branch_mode = st.num_swa > 0 ? BranchMode::checkpointed : BranchMode::any_page,
         .page_tokens = pt,
@@ -554,7 +555,7 @@ void Runtime::init_batch_pool(const PoolConfig& cfg) {
 
 void Runtime::ensure_taps_buffers() {
     if (state_ == nullptr || drafter_ == nullptr || num_taps_ <= 0) return;
-    const int need_rows = std::max(k_max_decode_m, state_->batch_logits_rows);
+    const int need_rows = std::max(k_max_step_rows, state_->batch_logits_rows);
     if (state_->dev_taps != nullptr && state_->dev_taps_max_rows >= need_rows &&
         state_->dev_taps_num_taps == num_taps_) {
         return;

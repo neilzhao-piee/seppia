@@ -47,7 +47,7 @@ class VisionEncoder;
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_max_decode_m = 16;
-inline constexpr int k_max_step_rows = 64;
+inline constexpr int k_max_step_rows = 128;
 inline constexpr int k_step_graph_cache_cap = 128;
 
 constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
@@ -59,7 +59,9 @@ constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
     if (rows <= 24) return 24;
     if (rows <= 32) return 32;
     if (rows <= 48) return 48;
-    return 64;
+    if (rows <= 64) return 64;
+    if (rows <= 96) return 96;
+    return 128;
 }
 
 enum class StepHeadKind : uint8_t {

@@ -51,6 +51,11 @@ void swa_ring_commit_slots_layers(const SwaLayerRingDesc* descs_dev, int num_lay
 
 void apply_edit_bf16(void* x_bf16, int rows, int hidden, const edit::Visit& visit, Stream stream);
 
+void post_norm_add_pre_norm_bf16(const void* sub_bf16, void* residual_io_bf16,
+                                 void* next_norm_out_bf16, const float* post_w, float post_eps,
+                                 const float* pre_w, float pre_eps, int rows, int hidden,
+                                 Stream stream);
+
 void vit_patchify_bf16(const float* rgb_norm_f32, void* patches_bf16, int grid_h, int grid_w,
                        int patch_size, Stream stream);
 

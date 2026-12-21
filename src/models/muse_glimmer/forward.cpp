@@ -135,6 +135,14 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
         (tree_spec_dev != nullptr && !is_batched) ? tree_spec_dev->depth : nullptr;
     const uint8_t* const tree_mask_dev =
         (tree_spec_dev != nullptr && !is_batched) ? tree_spec_dev->attn_mask : nullptr;
+    const bool use_fused_sandwich = !is_prefill && rows <= k_max_decode_m &&
+                                    !edit_plan_.is_active() && hidden <= 8192 && ((hidden & 3) == 0);
+    if (use_fused_sandwich && arch.num_layers > 0) {
+        nn::Tensor<const __nv_bfloat16> h0_view{h.data, rows, hidden};
+        nn::Tensor<__nv_bfloat16> xn0_view{x_norm.data, rows, hidden};
+        nn::RmsNorm<__nv_bfloat16, float>{weights_->blocks[0].attn_norm, arch.rms_norm_eps}.forward(
+            c, h0_view, xn0_view);
+    }
 
     for (int l = 0; l < arch.num_layers; ++l) {
         const BlockWeights& blk = weights_->blocks[static_cast<std::size_t>(l)];
@@ -149,8 +157,10 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
             auto lsc = c.scope();
             nn::Tensor<const __nv_bfloat16> h_view{h.data, active_rows, hidden};
             nn::Tensor<__nv_bfloat16> xn_view{x_norm.data, active_rows, hidden};
-            nn::RmsNorm<__nv_bfloat16, float>{blk.attn_norm, arch.rms_norm_eps}.forward(
-                c, h_view, xn_view);
+            if (!use_fused_sandwich) {
+                nn::RmsNorm<__nv_bfloat16, float>{blk.attn_norm, arch.rms_norm_eps}.forward(
+                    c, h_view, xn_view);
+            }
 
             const __nv_bfloat16* q_src = nullptr;
             const __nv_bfloat16* k_src = nullptr;
@@ -594,28 +604,49 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
         nn::Tensor<__nv_bfloat16> xn_act{x_norm.data, active_rows, hidden};
         nn::Tensor<__nv_bfloat16> sub_act{sub_out.data, active_rows, hidden};
 
-        nn::RmsNorm<__nv_bfloat16, float>{blk.post_attn_norm, arch.post_norm_eps}.forward(
-            c, sub_act, sub_act);
-        if (!c.is_measuring()) {
-            const edit::Visit attn_edit = edit_plan_.attn_at(l);
-            if (attn_edit.is_active()) {
-                kernels_mg::apply_edit_bf16(sub_act.data, active_rows, hidden, attn_edit, c.stream);
+        if (use_fused_sandwich) {
+            if (!c.is_measuring()) {
+                kernels_mg::post_norm_add_pre_norm_bf16(
+                    sub_act.data, h_act.data, xn_act.data, blk.post_attn_norm, arch.post_norm_eps,
+                    blk.ffn_norm, arch.rms_norm_eps, active_rows, hidden, c.stream);
             }
-        }
-        nn::add_inplace(c, h_act, sub_act);
+            blk.mlp.forward(c, xn_act, sub_act);
+            if (!c.is_measuring()) {
+                const float* const next_w =
+                    is_last_layer ? weights_->output_norm
+                                  : weights_->blocks[static_cast<std::size_t>(l + 1)].attn_norm;
+                __nv_bfloat16* const next_dst =
+                    (is_last_layer && y_final_out != nullptr) ? y_final_out : xn_act.data;
+                kernels_mg::post_norm_add_pre_norm_bf16(
+                    sub_act.data, h_act.data, next_dst, blk.post_ffn_norm, arch.post_norm_eps,
+                    next_w, arch.rms_norm_eps, active_rows, hidden, c.stream);
+            }
+        } else {
+            nn::RmsNorm<__nv_bfloat16, float>{blk.post_attn_norm, arch.post_norm_eps}.forward(
+                c, sub_act, sub_act);
+            if (!c.is_measuring()) {
+                const edit::Visit attn_edit = edit_plan_.attn_at(l);
+                if (attn_edit.is_active()) {
+                    kernels_mg::apply_edit_bf16(sub_act.data, active_rows, hidden, attn_edit,
+                                                c.stream);
+                }
+            }
+            nn::add_inplace(c, h_act, sub_act);
 
-        nn::RmsNorm<__nv_bfloat16, float>{blk.ffn_norm, arch.rms_norm_eps}.forward(
-            c, h_act, xn_act);
-        blk.mlp.forward(c, xn_act, sub_act);
-        nn::RmsNorm<__nv_bfloat16, float>{blk.post_ffn_norm, arch.post_norm_eps}.forward(
-            c, sub_act, sub_act);
-        if (!c.is_measuring()) {
-            const edit::Visit mlp_edit = edit_plan_.mlp_at(l);
-            if (mlp_edit.is_active()) {
-                kernels_mg::apply_edit_bf16(sub_act.data, active_rows, hidden, mlp_edit, c.stream);
+            nn::RmsNorm<__nv_bfloat16, float>{blk.ffn_norm, arch.rms_norm_eps}.forward(
+                c, h_act, xn_act);
+            blk.mlp.forward(c, xn_act, sub_act);
+            nn::RmsNorm<__nv_bfloat16, float>{blk.post_ffn_norm, arch.post_norm_eps}.forward(
+                c, sub_act, sub_act);
+            if (!c.is_measuring()) {
+                const edit::Visit mlp_edit = edit_plan_.mlp_at(l);
+                if (mlp_edit.is_active()) {
+                    kernels_mg::apply_edit_bf16(sub_act.data, active_rows, hidden, mlp_edit,
+                                                c.stream);
+                }
             }
+            nn::add_inplace(c, h_act, sub_act);
         }
-        nn::add_inplace(c, h_act, sub_act);
 
         if (!c.is_measuring() && taps_out != nullptr &&
             static_cast<std::size_t>(l) < tap_slot_.size() &&
@@ -653,18 +684,22 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
     const int out_rows = (key.head_kind == StepHeadKind::prefill_last) ? 1 : active_rows;
     nn::Tensor<__nv_bfloat16> y_final =
         (y_final_out != nullptr) ? nn::Tensor<__nv_bfloat16>{y_final_out, out_rows, hidden}
-                                 : c.alloc<__nv_bfloat16>(out_rows, hidden);
-    if (key.head_kind == StepHeadKind::prefill_last && !cropped_last && active_rows > 1) {
-        auto h_last = c.alloc<__nv_bfloat16>(1, hidden);
-        if (!c.is_measuring()) {
-            hybrid_ops::select_row_bf16(h.data, active_rows - 1, hidden, h_last.data, c.stream);
+                                 : (use_fused_sandwich && arch.num_layers > 0
+                                        ? nn::Tensor<__nv_bfloat16>{x_norm.data, out_rows, hidden}
+                                        : c.alloc<__nv_bfloat16>(out_rows, hidden));
+    if (!(use_fused_sandwich && arch.num_layers > 0)) {
+        if (key.head_kind == StepHeadKind::prefill_last && !cropped_last && active_rows > 1) {
+            auto h_last = c.alloc<__nv_bfloat16>(1, hidden);
+            if (!c.is_measuring()) {
+                hybrid_ops::select_row_bf16(h.data, active_rows - 1, hidden, h_last.data, c.stream);
+            }
+            nn::RmsNorm<__nv_bfloat16, float>{weights_->output_norm, arch.rms_norm_eps}.forward(
+                c, h_last, y_final);
+        } else {
+            nn::Tensor<const __nv_bfloat16> h_in{h.data, out_rows, hidden};
+            nn::RmsNorm<__nv_bfloat16, float>{weights_->output_norm, arch.rms_norm_eps}.forward(
+                c, h_in, y_final);
         }
-        nn::RmsNorm<__nv_bfloat16, float>{weights_->output_norm, arch.rms_norm_eps}.forward(
-            c, h_last, y_final);
-    } else {
-        nn::Tensor<const __nv_bfloat16> h_in{h.data, out_rows, hidden};
-        nn::RmsNorm<__nv_bfloat16, float>{weights_->output_norm, arch.rms_norm_eps}.forward(
-            c, h_in, y_final);
     }
 
     if (key.head_kind == StepHeadKind::none) return;
@@ -717,16 +752,18 @@ void Runtime::measure_and_alloc_decode_scratch() {
     const int max_r = std::clamp(
         std::max({k_max_decode_m, state_->max_slots, state_->batch_logits_rows}), k_max_decode_m,
         k_max_step_rows);
-    const std::array<int, 4> probe_rows{1, 8, k_max_decode_m, max_r};
+    const std::array<int, 5> probe_rows{1, 8, k_max_decode_m, max_r, k_max_step_rows};
     const int64_t dummy_pos = 0;
     for (int r : probe_rows) {
         for (bool paged : {false, true}) {
-            if (paged && state_->dev_batch_slots == nullptr) continue;
-            if (!paged && r > k_max_decode_m) continue;
+            if (paged && (state_->dev_batch_slots == nullptr || r > state_->batch_logits_rows)) {
+                continue;
+            }
             StepGraphKey key{};
             key.bucket_rows = static_cast<uint8_t>(r);
             key.bucket_slots = static_cast<uint8_t>(std::min(r, state_->max_slots));
-            key.head_kind = StepHeadKind::dense_logits;
+            key.head_kind = (!paged && r > k_max_decode_m) ? StepHeadKind::pruned_argmax
+                                                           : StepHeadKind::dense_logits;
             key.step_kind = paged ? StepKind::batch_decode
                                   : (r > 1 ? StepKind::wide_verify : StepKind::linear_decode);
             nn::Ctx m = nn::Ctx::measure();
@@ -824,7 +861,7 @@ void Runtime::run_or_replay_step(const StepGraphKey& key,
 
 void Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     const int m = static_cast<int>(tokens.size());
-    SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "muse_glimmer::set_inputs: invalid width");
+    SEPPIA_CHECK(m >= 1 && m <= k_max_step_rows, "muse_glimmer::set_inputs: invalid width");
     SEPPIA_CHECK(position >= 0 && position + m <= state_->max_ctx,
                  "muse_glimmer::set_inputs: position exceeds max_ctx");
     StepInDev& in = *state_->step_io.in_host();
