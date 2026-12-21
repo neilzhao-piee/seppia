@@ -840,7 +840,9 @@ if(SEPPIA_ENABLE_CUDA)
   target_link_libraries(seppia_model_nemochonk PRIVATE nlohmann_json::nlohmann_json)
 
   seppia_static_library(seppia_model_muse_glimmer
+    src/models/muse_glimmer/batch.cpp
     src/models/muse_glimmer/forward.cpp
+    src/models/muse_glimmer/kernels/ops.cu
     src/models/muse_glimmer/load.cpp
     src/models/muse_glimmer/muse_glimmer.cpp
     src/models/muse_glimmer/state.cpp
@@ -1277,6 +1279,8 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_nemochonk_gdp tests/l0/kernels_nemochonk_gdp.cpp seppia_model_nemochonk seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_nemochonk_vision tests/l0/kernels_nemochonk_vision.cpp seppia_model_nemochonk seppia_gpu_cuda)
     seppia_add_test(l0 nemochonk_step_graph_and_mtp_rollback tests/l0/nemochonk_step_graph_and_mtp_rollback.cpp seppia_model_nemochonk seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_muse_glimmer tests/l0/kernels_muse_glimmer.cpp seppia_model_muse_glimmer seppia_kernels_norm seppia_kernels_head seppia_gpu_cuda)
+    seppia_add_test(l0 muse_glimmer_step_graph_and_swa_lifecycle tests/l0/muse_glimmer_step_graph_and_swa_lifecycle.cpp seppia_model_muse_glimmer seppia_gpu_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l0 kv_all12_matrix tests/l0/kv_all12_matrix.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 quant_all_loaders tests/l0/quant_all_loaders.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 lora_quant_and_steering tests/l0/lora_quant_and_steering.cpp seppia_lora seppia_edit seppia_nn seppia_kernels_dense seppia_model_deepseek seppia_gpu_cuda seppia_models_common_host)
@@ -1313,6 +1317,8 @@ if(SEPPIA_BUILD_TESTS)
       kernels_nemochonk_gdp
       kernels_nemochonk_vision
       nemochonk_step_graph_and_mtp_rollback
+      kernels_muse_glimmer
+      muse_glimmer_step_graph_and_swa_lifecycle
       kernels_gqa_qsa
       models_hybrid_qkv_prep
       kernels_fp8_a16_and_hc_cluster
@@ -1338,6 +1344,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l1 model_contract tests/l1/model_contract.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_contract_deepseek tests/l1/model_contract_deepseek.cpp seppia_engine_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l1 model_contract_nemochonk tests/l1/model_contract_nemochonk.cpp seppia_engine_cuda nlohmann_json::nlohmann_json)
+    seppia_add_test(l1 model_contract_muse_glimmer tests/l1/model_contract_muse_glimmer.cpp seppia_engine_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l1 model_layer tests/l1/model_layer.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_reuse tests/l1/model_reuse.cpp seppia_engine_cuda)
     seppia_add_test(l1 model_decode_graph tests/l1/model_decode_graph.cpp seppia_engine_cuda)
