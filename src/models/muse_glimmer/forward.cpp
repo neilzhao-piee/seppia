@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/internal.h"
+#include "models/muse_glimmer/vision.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -97,7 +98,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                            int bucket_slots, bool is_prefill, bool defer_swa,
                            const int32_t* block_table, int max_pages, float* logits_out,
                            __nv_bfloat16* y_final_out, int slot_id, __nv_bfloat16* taps_out,
-                           const kernels::TreeSpec* tree_spec_dev) {
+                           const kernels::TreeSpec* tree_spec_dev, bool embed_already_normed) {
     auto outer = c.scope();
     const ArchParams& arch = weights_->arch;
     State& st = *state_;
@@ -121,7 +122,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
     } else {
         embed_tokens_to_bf16(c, tok_dev, {}, rows, h);
     }
-    nn::RmsNorm<__nv_bfloat16, float>{nullptr, arch.rms_norm_eps}.forward(c, h, h);
+    if (!embed_already_normed) {
+        nn::RmsNorm<__nv_bfloat16, float>{nullptr, arch.rms_norm_eps}.forward(c, h, h);
+    }
 
     auto x_norm = c.alloc<__nv_bfloat16>(rows, hidden);
     auto sub_out = c.alloc<__nv_bfloat16>(rows, hidden);
@@ -679,19 +682,31 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
 
     if (key.head_kind == StepHeadKind::pruned_argmax) {
         if (!c.is_measuring()) {
-            kernels::head::pruned::argmax(y_final.data, out_rows, st.pruned_unembed.weights,
-                                          st.pruned_unembed.index, st.dev_argmax,
-                                          st.pruned_unembed.ws, c.stream, nullptr, 0.0f);
+            for (int r0 = 0; r0 < out_rows; r0 += kernels::head::pruned::k_max_rows) {
+                const int cur = std::min(kernels::head::pruned::k_max_rows, out_rows - r0);
+                kernels::head::pruned::argmax(
+                    y_final.data +
+                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
+                    cur, st.pruned_unembed.weights, st.pruned_unembed.index, st.dev_argmax + r0,
+                    st.pruned_unembed.ws, c.stream, nullptr, 0.0f);
+            }
         }
         return;
     }
 
     if (key.head_kind == StepHeadKind::pruned_topk) {
         if (!c.is_measuring()) {
-            kernels::head::pruned::topk(y_final.data, out_rows, k_graph_top_k,
-                                        st.pruned_unembed.weights, st.pruned_unembed.index,
-                                        st.dev_topk_ids, st.dev_topk_vals, st.pruned_unembed.ws,
-                                        c.stream, nullptr, false);
+            for (int r0 = 0; r0 < out_rows; r0 += kernels::head::pruned::k_max_rows) {
+                const int cur = std::min(kernels::head::pruned::k_max_rows, out_rows - r0);
+                const std::size_t tk_off =
+                    static_cast<std::size_t>(r0) * static_cast<std::size_t>(k_graph_top_k);
+                kernels::head::pruned::topk(
+                    y_final.data +
+                        static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
+                    cur, k_graph_top_k, st.pruned_unembed.weights, st.pruned_unembed.index,
+                    st.dev_topk_ids + tk_off, st.dev_topk_vals + tk_off, st.pruned_unembed.ws,
+                    c.stream, nullptr, false);
+            }
             kernels::head::apply_logit_softcap(
                 st.dev_topk_vals,
                 static_cast<std::size_t>(out_rows) * static_cast<std::size_t>(k_graph_top_k),
@@ -733,7 +748,10 @@ void Runtime::measure_and_alloc_decode_scratch() {
             peak = std::max(peak, m.total_bytes());
         }
     }
+    const int chunk_sz = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, 512);
+    peak = std::max(peak, measure_prefill_scratch_bytes(chunk_sz));
     if (state_->decode_scratch.capacity_bytes() < peak) {
+        invalidate_step_graphs();
         state_->decode_scratch = cuda::Arena{};
         state_->decode_scratch = cuda::Arena(peak);
     }
@@ -744,7 +762,15 @@ std::size_t Runtime::measure_prefill_scratch_bytes(int target) const {
     StepGraphKey key{};
     key.head_kind = StepHeadKind::prefill_last;
     std::size_t need = 4096;
-    const std::array<int, 4> probe_lens{t, std::min(t, 128), std::min(t, 64), 16};
+    const std::array<int, 9> probe_lens{t,
+                                        std::min(t, 256),
+                                        std::min(t, 128),
+                                        std::min(t, 127),
+                                        std::min(t, 64),
+                                        std::min(t, 33),
+                                        std::min(t, 17),
+                                        16,
+                                        1};
     for (int p : probe_lens) {
         const int probe_pos0 = weights_->arch.sliding_window_tokens;
         nn::Ctx m = nn::Ctx::measure();
@@ -757,15 +783,16 @@ std::size_t Runtime::measure_prefill_scratch_bytes(int target) const {
 }
 
 void Runtime::ensure_prefill_scratch(int chunk_tokens) {
-    if (chunk_tokens <= state_->prefill_chunk_cap && state_->prefill_scratch.data() != nullptr &&
+    if (chunk_tokens <= state_->prefill_chunk_cap && state_->decode_scratch.data() != nullptr &&
         state_->prefill_io_arena.data() != nullptr) {
         return;
     }
     const int target = std::max(chunk_tokens, 64);
     const std::size_t need = measure_prefill_scratch_bytes(target);
-    if (state_->prefill_scratch.capacity_bytes() < need) {
-        state_->prefill_scratch = cuda::Arena{};
-        state_->prefill_scratch = cuda::Arena(need);
+    if (state_->decode_scratch.capacity_bytes() < need) {
+        invalidate_step_graphs();
+        state_->decode_scratch = cuda::Arena{};
+        state_->decode_scratch = cuda::Arena(need);
     }
     const PrefillIoLayout io = layout_prefill_io(target, model_.hidden);
     if (state_->prefill_io_arena.capacity_bytes() < io.total_bytes) {
@@ -957,6 +984,18 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
     const int chunk_sz = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, 512);
     ensure_prefill_scratch(std::min(n_tok, chunk_sz));
 
+    std::vector<EncodedVisionImage> enc_imgs;
+    if (!req.images.empty()) {
+        SEPPIA_CHECK(vision_ != nullptr,
+                     "muse_glimmer::prefill: image supplied but vision encoder is not loaded");
+        enc_imgs.reserve(req.images.size());
+        for (const PromptImage& img : req.images) {
+            SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),
+                         "muse_glimmer::prefill: empty image payload");
+            enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
+        }
+    }
+
     const bool want_taps = req.record_taps && drafter != nullptr && num_taps_ > 0;
     const int total_prompt = req.total_seq_tokens > 0 ? req.total_seq_tokens : (req.start_pos + n_tok);
     const int swa_win = weights_->arch.sliding_window_tokens;
@@ -983,10 +1022,57 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
         const std::span<const int32_t> chunk_toks =
             req.tokens.subspan(static_cast<std::size_t>(off), static_cast<std::size_t>(len));
 
+        bool chunk_has_image = false;
+        for (std::size_t ii = 0; ii < req.images.size(); ++ii) {
+            const int img_begin = req.images[ii].token_pos;
+            const int img_end = img_begin + enc_imgs[ii].total_tokens;
+            if (std::max(c0, img_begin) < std::min(c1, img_end)) {
+                chunk_has_image = true;
+                break;
+            }
+        }
+
         const __nv_bfloat16* emb_override = nullptr;
-        if (weights_->embed_on_host) {
-            nn::Ctx ec = nn::Ctx::over(state_->prefill_scratch.data(),
-                                       state_->prefill_scratch.capacity_bytes(), s);
+        bool emb_already_normed = false;
+        if (chunk_has_image) {
+            nn::Ctx ec = nn::Ctx::over(state_->decode_scratch.data(),
+                                       state_->decode_scratch.capacity_bytes(), s);
+            nn::Tensor<__nv_bfloat16> dst_emb{state_->prefill_emb_dev, len, model_.hidden};
+            nn::Embedding emb{weights_->embed, nullptr, &paths(), weights_->arch.rms_norm_eps};
+            if (weights_->embed_on_host) {
+                emb.forward_host(ec, chunk_toks, dst_emb);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(state_->prefill_tok_dev, chunk_toks.data(),
+                                           static_cast<std::size_t>(len) * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, s));
+                emb.forward(ec, state_->prefill_tok_dev, len, dst_emb);
+            }
+            nn::RmsNorm<__nv_bfloat16, float>{nullptr, weights_->arch.rms_norm_eps}.forward(
+                ec, dst_emb, dst_emb);
+            const std::size_t row_bytes =
+                static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+            for (std::size_t ii = 0; ii < req.images.size(); ++ii) {
+                const int img_begin = req.images[ii].token_pos;
+                const int img_end = img_begin + enc_imgs[ii].total_tokens;
+                const int ov_begin = std::max(c0, img_begin);
+                const int ov_end = std::min(c1, img_end);
+                if (ov_begin < ov_end) {
+                    const std::size_t copy_rows = static_cast<std::size_t>(ov_end - ov_begin);
+                    const std::size_t src_row = static_cast<std::size_t>(ov_begin - img_begin);
+                    const std::size_t dst_row = static_cast<std::size_t>(ov_begin - c0);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        static_cast<std::byte*>(static_cast<void*>(state_->prefill_emb_dev)) +
+                            dst_row * row_bytes,
+                        static_cast<const std::byte*>(enc_imgs[ii].embeddings.data()) +
+                            src_row * row_bytes,
+                        copy_rows * row_bytes, cudaMemcpyDeviceToDevice, s));
+                }
+            }
+            emb_override = state_->prefill_emb_dev;
+            emb_already_normed = true;
+        } else if (weights_->embed_on_host) {
+            nn::Ctx ec = nn::Ctx::over(state_->decode_scratch.data(),
+                                       state_->decode_scratch.capacity_bytes(), s);
             nn::Embedding emb{weights_->embed, nullptr, &paths(), weights_->arch.rms_norm_eps};
             emb.forward_host(ec, chunk_toks,
                              nn::Tensor<__nv_bfloat16>{state_->prefill_emb_dev, len, model_.hidden});
@@ -1004,33 +1090,42 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
         key.kv_generation = state_->kv_generation;
         key.edit_plan_hash = edit_plan_.hash;
 
-        nn::Ctx c = nn::Ctx::over(state_->prefill_scratch.data(),
-                                  state_->prefill_scratch.capacity_bytes(), s);
+        nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                  state_->decode_scratch.capacity_bytes(), s);
         forward_step(c, key, len, c0, nullptr, state_->prefill_tok_dev, emb_override, nullptr, 1,
                      true, false, bt, max_pages, slot_logits, nullptr, slot_id,
-                     chunk_needs_taps ? state_->dev_prefill_taps : nullptr, nullptr);
+                     chunk_needs_taps ? state_->dev_prefill_taps : nullptr, nullptr,
+                     emb_already_normed);
 
         if (want_taps && drafter != nullptr) {
+            const bool use_slot_api = (slot_id > 0 || state_->batch_pool_initialized);
+            auto feed_drafter = [&](std::span<const int32_t> toks, const uint16_t* taps_ptr,
+                                    int start_p) {
+                if (use_slot_api) {
+                    drafter->observe_slot(slot_id, start_p, toks, taps_ptr, s);
+                } else {
+                    drafter->note_prompt(toks, taps_ptr, start_p, s);
+                }
+            };
             if (c1 <= tail_begin) {
-                drafter->note_prompt(chunk_toks, nullptr, c0, s);
+                feed_drafter(chunk_toks, nullptr, c0);
             } else if (c0 < tail_begin) {
                 const int skip = tail_begin - c0;
                 const int keep = len - skip;
                 if (skip > 0) {
-                    drafter->note_prompt(chunk_toks.subspan(0, static_cast<std::size_t>(skip)),
-                                         nullptr, c0, s);
+                    feed_drafter(chunk_toks.subspan(0, static_cast<std::size_t>(skip)), nullptr,
+                                 c0);
                 }
                 const uint16_t* const sliced_taps =
                     reinterpret_cast<const uint16_t*>(state_->dev_prefill_taps) +
                     static_cast<std::size_t>(skip) * static_cast<std::size_t>(num_taps_) *
                         static_cast<std::size_t>(model_.hidden);
-                drafter->note_prompt(chunk_toks.subspan(static_cast<std::size_t>(skip),
-                                                        static_cast<std::size_t>(keep)),
-                                     sliced_taps, tail_begin, s);
+                feed_drafter(chunk_toks.subspan(static_cast<std::size_t>(skip),
+                                                static_cast<std::size_t>(keep)),
+                             sliced_taps, tail_begin);
             } else {
-                drafter->note_prompt(chunk_toks,
-                                     reinterpret_cast<const uint16_t*>(state_->dev_prefill_taps),
-                                     c0, s);
+                feed_drafter(chunk_toks,
+                             reinterpret_cast<const uint16_t*>(state_->dev_prefill_taps), c0);
             }
         }
     }
@@ -1054,9 +1149,73 @@ void Runtime::copy_logits_to_host(const float* logits_dev, std::span<float> out_
 void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                                 std::span<const int> verify_row_buckets,
                                 std::size_t vram_floor_bytes) {
-    (void)slot_buckets;
-    (void)verify_row_buckets;
-    (void)vram_floor_bytes;
+    if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
+    constexpr std::size_t k_min_free = std::size_t{256} << 20;
+    const std::size_t stop_floor = std::max(vram_floor_bytes, k_min_free);
+    auto has_headroom = [&]() -> bool {
+        std::size_t free_b = 0;
+        std::size_t total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return free_b >= stop_floor;
+    };
+
+    const bool has_pruned = state_->pruned_unembed.ready;
+    const StepHeadKind def_head = has_pruned ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
+    const bool rec_taps = (drafter_ != nullptr && num_taps_ > 0 && state_->dev_taps != nullptr);
+    const Stream s = stream_.get();
+    const uint16_t edit_flag =
+        edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0};
+
+    auto warm = [&](int rows, int slots, StepHeadKind hk, bool defer, bool tree) -> bool {
+        const uint8_t br = pick_step_row_bucket(rows);
+        const int bs = std::min<int>(br, models::pick_slot_bucket(slots, state_->max_slots));
+        if (static_cast<int>(br) > state_->batch_logits_rows || bs <= 0) return true;
+        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
+        StepGraphKey key{};
+        key.bucket_rows = br;
+        key.bucket_slots = static_cast<uint8_t>(bs);
+        key.head_kind = hk;
+        key.step_kind = StepKind::batch_decode;
+        key.flags = static_cast<uint16_t>(k_step_paged_kv) | edit_flag |
+                    (defer ? static_cast<uint16_t>(k_step_defer_swa) : uint16_t{0}) |
+                    (rec_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0}) |
+                    (tree ? static_cast<uint16_t>(k_step_batch_tree) : uint16_t{0});
+        key.kv_generation = state_->kv_generation;
+        key.edit_plan_hash = edit_plan_.hash;
+        if (step_graphs_.contains(key)) return true;
+        if (!has_headroom()) return false;
+        const kernels::TreeSpec* const trees_dev = tree ? state_->dev_batch_slot_trees : nullptr;
+        (void)model::capture_only(step_graphs_, key, s, [&] {
+            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                      state_->decode_scratch.capacity_bytes(), s);
+            forward_step(c, key, static_cast<int>(br), 0, nullptr, state_->dev_batch_tokens,
+                         weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
+                         state_->batch_sampler.slot_inputs_dev(), bs, false, defer,
+                         state_->dev_block_tables, state_->max_pages_per_slot,
+                         state_->dev_batch_logits, state_->dev_y_final, 0,
+                         rec_taps ? state_->dev_taps : nullptr, trees_dev);
+        });
+        return true;
+    };
+
+    for (int sb : slot_buckets) {
+        if (sb <= 0 || sb > state_->max_slots) continue;
+        if (!warm(sb, sb, def_head, false, false)) return;
+        if (has_pruned && !warm(sb, sb, StepHeadKind::pruned_topk, false, false)) return;
+    }
+    if (drafter_ != nullptr && batch_spec().supports_batch_trees) {
+        for (int sb : slot_buckets) {
+            if (sb < 2 || sb > kernels::k_max_batch_tree_slots || sb > state_->max_slots) continue;
+            for (int r : verify_row_buckets) {
+                if (r >= sb * 4 && r <= sb * 8 && r <= state_->batch_logits_rows) {
+                    if (!warm(r, sb, def_head, true, true)) return;
+                }
+            }
+        }
+    }
 }
 
 }  // namespace seppia::models::muse_glimmer

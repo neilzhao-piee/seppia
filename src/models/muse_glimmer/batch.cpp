@@ -6,6 +6,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/head_policy.h"
+#include "models/common/hybrid.h"
 #include "nn/embedding.h"
 
 #include <cuda_runtime.h>
@@ -90,13 +91,21 @@ BatchResult Runtime::step_batch(const BatchRequest& req) {
         if (si.draft_tokens > 0) any_draft = true;
     }
 
+    const bool use_batch_tree = req.has_batch_trees() && batch_spec().supports_batch_trees &&
+                                state_->dev_batch_slot_trees != nullptr &&
+                                capture_slots <= kernels::k_max_batch_tree_slots;
+    const bool use_dev_draft_trees = use_batch_tree && req.dev_drafts.use_trees &&
+                                     req.dev_drafts.slot_trees_dev != nullptr;
+    const bool use_dev_draft_linear = !use_batch_tree && !weights_->embed_on_host &&
+                                      req.dev_drafts.tokens_dev != nullptr &&
+                                      req.dev_drafts.stride_tokens > 0;
+
     BatchRequest effective_req = req;
     effective_req.bucket_slots = capture_slots;
     effective_req.verify_bucket_rows = req.is_spec_verify() ? exec_rows : 0;
     effective_req.total_rows = exec_rows;
 
-    const bool has_pruned =
-        state_->pruned_unembed.ready && exec_rows <= kernels::head::pruned::k_max_rows;
+    const bool has_pruned = state_->pruned_unembed.ready && exec_rows <= k_max_step_rows;
     const models::SamplerGraphKey sk =
         state_->batch_sampler.select_graph_key(effective_req, has_pruned, false);
     const StepHeadKind head_kind = head_kind_from_sampler(sk);
@@ -113,7 +122,16 @@ BatchResult Runtime::step_batch(const BatchRequest& req) {
         if (si.slot_id < 0 || si.offset_rows < 0 || si.offset_rows >= exec_rows) continue;
         host_toks[si.offset_rows] = si.token_id;
         const int draft_base = si.offset_rows - slot_idx;
-        if (!req.draft_token_ids.empty()) {
+        if (use_batch_tree && !req.slot_trees.empty() &&
+            slot_idx < static_cast<int>(req.slot_trees.size())) {
+            const kernels::TreeSpec& ts = req.slot_trees[static_cast<std::size_t>(slot_idx)];
+            const int n_nodes = std::min(ts.num_nodes, 1 + si.draft_tokens);
+            for (int j = 1; j < n_nodes; ++j) {
+                if (si.offset_rows + j < exec_rows) {
+                    host_toks[si.offset_rows + j] = ts.tokens[j];
+                }
+            }
+        } else if (!req.draft_token_ids.empty()) {
             for (int d = 0; d < si.draft_tokens; ++d) {
                 const int r = si.offset_rows + 1 + d;
                 if (r < exec_rows && draft_base + d >= 0 &&
@@ -127,6 +145,70 @@ BatchResult Runtime::step_batch(const BatchRequest& req) {
                                static_cast<std::size_t>(exec_rows) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
 
+    if (use_batch_tree && (!req.slot_trees.empty() || !req.dev_drafts.use_trees)) {
+        for (int slot_idx = 0; slot_idx < capture_slots; ++slot_idx) {
+            if (slot_idx < req.active_slots &&
+                slot_idx < static_cast<int>(req.slot_trees.size())) {
+                kernels::TreeSpec ts = req.slot_trees[static_cast<std::size_t>(slot_idx)];
+                ts.tokens[0] = req.slots[static_cast<std::size_t>(slot_idx)].token_id;
+                state_->host_batch_slot_trees_pinned[slot_idx] = ts;
+            } else if (slot_idx < req.active_slots) {
+                const SlotInput& si = req.slots[static_cast<std::size_t>(slot_idx)];
+                kernels::TreeSpec ts = kernels::make_linear_tree_spec(
+                    std::min(1 + std::max(0, si.draft_tokens), kernels::k_max_tree_nodes));
+                ts.tokens[0] = si.token_id;
+                const int draft_base = si.offset_rows - slot_idx;
+                for (int j = 1; j < ts.num_nodes; ++j) {
+                    if (draft_base + j - 1 >= 0 &&
+                        draft_base + j - 1 < static_cast<int>(req.draft_token_ids.size())) {
+                        ts.tokens[j] =
+                            req.draft_token_ids[static_cast<std::size_t>(draft_base + j - 1)];
+                    }
+                }
+                state_->host_batch_slot_trees_pinned[slot_idx] = ts;
+            } else {
+                state_->host_batch_slot_trees_pinned[slot_idx] = kernels::make_linear_tree_spec(1);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            state_->dev_batch_slot_trees, state_->host_batch_slot_trees_pinned,
+            static_cast<std::size_t>(capture_slots) * sizeof(kernels::TreeSpec),
+            cudaMemcpyHostToDevice, stream));
+    }
+
+    if (use_dev_draft_trees || use_dev_draft_linear) {
+        StepInDev& in = *state_->step_io.in_host();
+        in = {};
+        in.active_rows = exec_rows;
+        in.active_slots = req.active_slots;
+        if (use_dev_draft_trees) {
+            in.dev_draft_slot_trees = req.dev_drafts.slot_trees_dev;
+        } else {
+            in.dev_draft_tokens = req.dev_drafts.tokens_dev;
+            in.dev_draft_stride = req.dev_drafts.stride_tokens;
+        }
+        for (int b = 0; b < k_max_active_slots; ++b) {
+            in.draft_src_idx[b] = req.dev_drafts.slot_src_idx[static_cast<std::size_t>(b)];
+        }
+        const StepInDev* in_dev = state_->step_io.in_mapped_dev();
+        if (in_dev == nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync(state_->step_in_dev, &in, sizeof(StepInDev),
+                                       cudaMemcpyHostToDevice, stream));
+            in_dev = state_->step_in_dev;
+        }
+        if (use_dev_draft_trees) {
+            hybrid_ops::patch_batch_tree_specs(
+                state_->dev_batch_tokens, state_->dev_batch_slot_trees,
+                state_->batch_sampler.slot_inputs_dev(), capture_slots,
+                &in_dev->dev_draft_slot_trees, in_dev->draft_src_idx, exec_rows, stream);
+        } else {
+            hybrid_ops::patch_batch_draft_tokens(
+                state_->dev_batch_tokens, state_->batch_sampler.draft_token_ids_dev_mut(),
+                state_->batch_sampler.slot_inputs_dev(), capture_slots, &in_dev->dev_draft_tokens,
+                &in_dev->dev_draft_stride, in_dev->draft_src_idx, exec_rows, stream);
+        }
+    }
+
     if (weights_->embed_on_host) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), stream);
@@ -139,6 +221,8 @@ BatchResult Runtime::step_batch(const BatchRequest& req) {
     const bool defer_swa = any_draft;
     const bool record_dflash_taps =
         req.record_taps && num_taps_ > 0 && state_->dev_taps != nullptr;
+    const kernels::TreeSpec* const trees_dev =
+        use_batch_tree ? state_->dev_batch_slot_trees : nullptr;
 
     StepGraphKey key{};
     key.bucket_rows = bucket_rows;
@@ -150,7 +234,8 @@ BatchResult Runtime::step_batch(const BatchRequest& req) {
                 (sk.has_modifiers ? static_cast<uint16_t>(k_step_has_modifiers) : uint16_t{0}) |
                 (sk.has_bitmask ? static_cast<uint16_t>(k_step_has_bitmask) : uint16_t{0}) |
                 (defer_swa ? static_cast<uint16_t>(k_step_defer_swa) : uint16_t{0}) |
-                (record_dflash_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0});
+                (record_dflash_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0}) |
+                (use_batch_tree ? static_cast<uint16_t>(k_step_batch_tree) : uint16_t{0});
     key.kv_generation = state_->kv_generation;
     key.edit_plan_hash = edit_plan_.hash;
 
@@ -174,42 +259,71 @@ BatchResult Runtime::step_batch(const BatchRequest& req) {
                      state_->batch_sampler.slot_inputs_dev(), capture_slots, false, defer_swa,
                      state_->dev_block_tables, state_->max_pages_per_slot, state_->dev_batch_logits,
                      state_->dev_y_final, 0, record_dflash_taps ? state_->dev_taps : nullptr,
-                     nullptr);
+                     trees_dev);
     });
     const bool was_capture = graphs_enabled_ && !had_graph && step_graphs_.contains(key);
-
-    if (head_kind == StepHeadKind::pruned_argmax) {
-        state_->batch_sampler.emit_sample_argmax(state_->dev_argmax, effective_req, stream);
-    } else if (head_kind == StepHeadKind::pruned_topk) {
-        state_->batch_sampler.emit_sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
-                                               k_graph_top_k, effective_req, stream);
-    } else {
-        state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits, model_.vocab_size,
-                                                    effective_req, stream, sk.has_modifiers);
+    if (use_batch_tree) {
+        perf::state().record_batch_tree(graphs_enabled_ && step_graphs_.contains(key),
+                                        graphs_enabled_ ? nullptr : "graphs_disabled", false);
     }
 
-    if (kv::is_sealed(state_->kv_fmt) && state_->num_full > 0) {
+    if (head_kind == StepHeadKind::pruned_argmax) {
+        state_->batch_sampler.emit_sample_argmax(state_->dev_argmax, effective_req, stream,
+                                                 trees_dev);
+    } else if (head_kind == StepHeadKind::pruned_topk) {
+        state_->batch_sampler.emit_sample_topk(state_->dev_topk_ids, state_->dev_topk_vals,
+                                               k_graph_top_k, effective_req, stream, trees_dev);
+    } else {
+        state_->batch_sampler.emit_apply_and_sample(state_->dev_batch_logits, model_.vocab_size,
+                                                    effective_req, stream, sk.has_modifiers,
+                                                    trees_dev);
+    }
+
+    if (state_->num_full > 0) {
         const ArchParams& arch = weights_->arch;
-        kernels::attn::GqaSealStepSlots seal{
-            .format = state_->kv_fmt,
-            .layers = state_->num_full,
-            .slots_dev = state_->batch_sampler.slot_inputs_dev(),
-            .slot_accepted_dev = state_->batch_sampler.slot_accepted_tokens_dev(),
-            .bucket_slots = capture_slots,
-            .block_tables = state_->dev_block_tables,
-            .max_pages_per_slot = state_->max_pages_per_slot,
-            .k_page_stride_bytes = state_->kv_k_page_stride,
-            .v_page_stride_bytes = state_->kv_v_page_stride,
-            .aux_page_stride_bytes = state_->kv_aux_page_stride,
-            .win_slot_stride_bytes = state_->win_slot_stride,
-            .shape = kernels::attn::GqaShape{arch.q_heads, arch.kv_heads, arch.head_dim},
-        };
-        std::copy_n(state_->kv_k, state_->num_full, seal.k_cache);
-        std::copy_n(state_->kv_v, state_->num_full, seal.v_cache);
-        std::copy_n(state_->kv_aux, state_->num_full, seal.aux_cache);
-        std::copy_n(state_->kv_k_win, state_->num_full, seal.k_win_base);
-        std::copy_n(state_->kv_v_win, state_->num_full, seal.v_win_base);
-        kernels::attn::gqa_seal_step_slots(seal, stream);
+        const kernels::attn::GqaShape gshape{arch.q_heads, arch.kv_heads, arch.head_dim};
+        if (!kv::is_sealed(state_->kv_fmt)) {
+            if (use_batch_tree) {
+                kernels::attn::GqaCompactKvSlots cargs{
+                    .format = state_->kv_fmt,
+                    .layers = state_->num_full,
+                    .slots_dev = state_->batch_sampler.slot_inputs_dev(),
+                    .slot_commits_dev = state_->batch_sampler.slot_tree_commits_dev(),
+                    .bucket_slots = capture_slots,
+                    .block_tables = state_->dev_block_tables,
+                    .max_pages_per_slot = state_->max_pages_per_slot,
+                    .k_page_stride_bytes = state_->kv_k_page_stride,
+                    .v_page_stride_bytes = state_->kv_v_page_stride,
+                    .aux_page_stride_bytes = state_->kv_aux_page_stride,
+                    .shape = gshape,
+                };
+                std::copy_n(state_->kv_k, state_->num_full, cargs.k_cache);
+                std::copy_n(state_->kv_v, state_->num_full, cargs.v_cache);
+                std::copy_n(state_->kv_aux, state_->num_full, cargs.aux_cache);
+                kernels::attn::gqa_compact_kv_slots(cargs, stream);
+            }
+        } else {
+            kernels::attn::GqaSealStepSlots seal{
+                .format = state_->kv_fmt,
+                .layers = state_->num_full,
+                .slots_dev = state_->batch_sampler.slot_inputs_dev(),
+                .slot_accepted_dev = state_->batch_sampler.slot_accepted_tokens_dev(),
+                .bucket_slots = capture_slots,
+                .block_tables = state_->dev_block_tables,
+                .max_pages_per_slot = state_->max_pages_per_slot,
+                .k_page_stride_bytes = state_->kv_k_page_stride,
+                .v_page_stride_bytes = state_->kv_v_page_stride,
+                .aux_page_stride_bytes = state_->kv_aux_page_stride,
+                .win_slot_stride_bytes = state_->win_slot_stride,
+                .shape = gshape,
+            };
+            std::copy_n(state_->kv_k, state_->num_full, seal.k_cache);
+            std::copy_n(state_->kv_v, state_->num_full, seal.v_cache);
+            std::copy_n(state_->kv_aux, state_->num_full, seal.aux_cache);
+            std::copy_n(state_->kv_k_win, state_->num_full, seal.k_win_base);
+            std::copy_n(state_->kv_v_win, state_->num_full, seal.v_win_base);
+            kernels::attn::gqa_seal_step_slots(seal, stream);
+        }
     }
 
     const float* const logits_for_logprobs =

@@ -85,6 +85,7 @@ enum StepFlags : uint16_t {
     k_step_tree_verify = 1u << 5,
     k_step_record_taps = 1u << 6,
     k_step_swa_staged = 1u << 7,
+    k_step_batch_tree = 1u << 8,
 };
 
 struct StepGraphKey {
@@ -106,6 +107,10 @@ struct StepInDev {
     int64_t pos[2]{};
     int32_t active_rows = 1;
     int32_t active_slots = 1;
+    const int32_t* dev_draft_tokens = nullptr;
+    int32_t dev_draft_stride = 0;
+    const kernels::TreeSpec* dev_draft_slot_trees = nullptr;
+    int8_t draft_src_idx[k_max_active_slots]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
 static_assert(!std::is_polymorphic_v<StepInDev>);
@@ -259,6 +264,7 @@ struct State {
     int max_slots = 1;
     int max_kv_pages = 0;
     int mapped_kv_pages = 0;
+    int init_mapped_pages = 0;
     int max_pages_per_slot = 0;
     int checkpoint_slots = 0;
     bool batch_pool_initialized = false;
@@ -272,6 +278,7 @@ struct State {
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_batch_tokens = nullptr;
     kernels::SlotInput* dev_batch_slots = nullptr;
+    kernels::TreeSpec* dev_batch_slot_trees = nullptr;
     float* dev_batch_logits = nullptr;
     int batch_logits_rows = 0;
     std::vector<std::vector<int32_t>> host_slot_pages;
@@ -305,7 +312,6 @@ struct State {
     int32_t* dev_tree_emitted = nullptr;
 
     cuda::Arena decode_scratch;
-    cuda::Arena prefill_scratch;
     cuda::Arena prefill_io_arena;
     int32_t* prefill_tok_dev = nullptr;
     __nv_bfloat16* prefill_emb_dev = nullptr;
@@ -317,6 +323,7 @@ struct State {
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     kernels::TreeCommit* host_tree_commit_pinned = nullptr;
     int32_t* host_tree_emitted_pinned = nullptr;
+    kernels::TreeSpec* host_batch_slot_trees_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
 
     cuda::Arena taps_arena;
@@ -375,7 +382,8 @@ class Runtime final : public ModelRuntime {
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
-    bool has_vision() const noexcept override { return false; }
+    bool has_vision() const noexcept override { return vision_ != nullptr; }
+    image::GridSpec vision_grid() const noexcept override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
@@ -418,6 +426,7 @@ class Runtime final : public ModelRuntime {
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
     bool supports_paged_solo_spec() const noexcept override { return true; }
+    bool supports_sliced_vision() const noexcept override { return true; }
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
@@ -443,7 +452,8 @@ class Runtime final : public ModelRuntime {
                       int bucket_slots, bool is_prefill, bool defer_swa, const int32_t* block_table,
                       int max_pages, float* logits_out, __nv_bfloat16* y_final_out, int slot_id = 0,
                       __nv_bfloat16* taps_out = nullptr,
-                      const kernels::TreeSpec* tree_spec_dev = nullptr);
+                      const kernels::TreeSpec* tree_spec_dev = nullptr,
+                      bool embed_already_normed = false);
 
     void run_or_replay_step(const StepGraphKey& key, const std::function<void(nn::Ctx&)>& emit);
     void stage_step_in(Stream s);
@@ -468,6 +478,7 @@ class Runtime final : public ModelRuntime {
     cuda::OwnedStream stream_{};
     std::unique_ptr<Weights> weights_;
     std::unique_ptr<State> state_;
+    std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
     std::vector<int> tap_slot_;
     int num_taps_ = 0;

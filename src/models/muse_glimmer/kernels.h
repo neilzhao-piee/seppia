@@ -51,4 +51,20 @@ void swa_ring_commit_slots_layers(const SwaLayerRingDesc* descs_dev, int num_lay
 
 void apply_edit_bf16(void* x_bf16, int rows, int hidden, const edit::Visit& visit, Stream stream);
 
+void vit_patchify_bf16(const float* rgb_norm_f32, void* patches_bf16, int grid_h, int grid_w,
+                       int patch_size, Stream stream);
+
+void vit_add_pos_emb_bilinear_bf16(void* x_bf16, const void* pos_table_bf16, int grid_h, int grid_w,
+                                   int table_side, int hidden, Stream stream);
+
+void vit_rope_2d_axial_bf16(void* q_bf16, void* k_bf16, int grid_h, int grid_w, int heads,
+                            int head_dim, float rope_theta, bool interleaved_rope, Stream stream);
+
+void vit_attn_bf16_f32accum(const void* q_bf16, const void* k_bf16, const void* v_bf16,
+                            void* out_bf16, int grid_h, int grid_w, int heads, int head_dim,
+                            int window_patches, Stream stream);
+
+void vit_pixel_shuffle_2x2_bf16(const void* src_bf16, void* dst_bf16, int grid_h, int grid_w,
+                                int hidden, Stream stream);
+
 }  // namespace seppia::models::muse_glimmer::kernels_mg

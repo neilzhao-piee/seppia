@@ -183,9 +183,11 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         const bool fast_greedy_eligible =
             (sampling.temperature <= 0.0f) && !modifier.is_active() &&
             (constraint == nullptr || !constraint->is_active()) && st.pruned_unembed.ready;
+        const int max_linear_draft =
+            fast_greedy_eligible ? (max_verify - 1)
+                                 : std::min(max_verify - 1, kernels::head::k_fast_max_rows - 1);
 
-        if (max_draft > 0 && sampling.temperature <= 0.0f &&
-            (constraint == nullptr || !constraint->is_active())) {
+        if (max_draft > 0 && fast_greedy_eligible) {
             const int wide_k = drafter.wide_draft_tokens(wide_probe, sampling.temperature);
             if (wide_k >= 8) {
                 k_draft = std::min(wide_k, max_verify - 1);
@@ -206,16 +208,16 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 max_verify >= kernels::k_max_tree_nodes) {
                 is_tree = true;
                 k_draft = kernels::k_max_tree_nodes - 1;
-            } else {
+            } else if (max_linear_draft > 0) {
                 const bool can_device_handoff =
                     fast_greedy_eligible && !weights_->embed_on_host &&
                     prop.tokens_dev != nullptr && prop.host_count > 0 &&
-                    prop.host_count <= max_verify - 1;
+                    prop.host_count <= max_linear_draft;
                 if (can_device_handoff) {
                     k_draft = prop.host_count;
                     used_device_handoff = true;
                 } else {
-                    k_draft = models::download_draft_tokens(prop, max_verify - 1, &host_count_tmp,
+                    k_draft = models::download_draft_tokens(prop, max_linear_draft, &host_count_tmp,
                                                             draft_host.data(), s);
                     if (constraint != nullptr && constraint->is_active() && k_draft > 0) {
                         k_draft = clip_constrained_draft(
@@ -275,8 +277,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 ? st.dev_block_tables
                 : nullptr;
         const bool defer_swa = (m > 1);
-        const bool fast_greedy_verify =
-            fast_greedy_eligible && m <= kernels::head::pruned::k_max_rows;
+        const bool fast_greedy_verify = fast_greedy_eligible;
 
         StepGraphKey key{};
         key.bucket_rows = static_cast<uint8_t>(m);
@@ -352,6 +353,30 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                                            sizeof(int32_t), cudaMemcpyDeviceToHost, s));
                 cuda::sync_download(s);
                 bonus_tok = *st.host_out_token_pinned;
+            } else if (m > kernels::head::k_fast_max_rows) {
+                CUDA_CHECK(cudaMemcpyAsync(st.host_tree_emitted_pinned, st.dev_argmax,
+                                           static_cast<std::size_t>(m) * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, s));
+                if (used_device_handoff) {
+                    CUDA_CHECK(cudaMemcpyAsync(st.host_batch_tokens_pinned, prop.tokens_dev,
+                                               static_cast<std::size_t>(k_draft) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, s));
+                }
+                cuda::sync_download(s);
+                if (used_device_handoff) {
+                    for (int i = 0; i < k_draft; ++i) {
+                        const int32_t dt = st.host_batch_tokens_pinned[i];
+                        draft_host[static_cast<std::size_t>(i)] = dt;
+                        batch_toks[static_cast<std::size_t>(1 + i)] = dt;
+                    }
+                }
+                accepted_drafts = 0;
+                while (accepted_drafts < k_draft &&
+                       st.host_tree_emitted_pinned[accepted_drafts] ==
+                           draft_host[static_cast<std::size_t>(accepted_drafts)]) {
+                    ++accepted_drafts;
+                }
+                bonus_tok = st.host_tree_emitted_pinned[accepted_drafts];
             } else if (used_device_handoff) {
                 draft::Proposal ver_prop{};
                 ver_prop.tokens_dev = prop.tokens_dev;

@@ -59,6 +59,8 @@ const text::ChatDialect& chat_dialect() noexcept {
         .structured_output_header = k_structured_output_header,
         .allow_bare_recipient_switch = true,
         .inject_json_schema_in_system = true,
+        .image_start = "<|image_start|>",
+        .image_end = "<|image_end|>",
     };
     return k_dialect;
 }

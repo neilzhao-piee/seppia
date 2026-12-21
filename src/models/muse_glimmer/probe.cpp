@@ -110,6 +110,7 @@ ArchParams arch_from_model_config(const ModelConfig& cfg) {
     if (cfg.vocab_size > 0) arch.vocab_size = cfg.vocab_size;
     if (cfg.sliding_window > 0) arch.sliding_window_tokens = cfg.sliding_window;
     if (cfg.full_attn_interval > 0) arch.full_attn_interval = cfg.full_attn_interval;
+    if (cfg.orig_max_pos > 0) arch.max_pos_tokens = cfg.orig_max_pos;
     if (cfg.rope_theta > 0.0f) arch.rope_theta = cfg.rope_theta;
     if (cfg.rms_norm_eps > 0.0f) arch.rms_norm_eps = cfg.rms_norm_eps;
     if (cfg.rope_kind == RopeKind::neox || cfg.rope_kind == RopeKind::interleaved) {

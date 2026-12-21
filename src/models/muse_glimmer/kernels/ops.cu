@@ -404,4 +404,317 @@ void apply_edit_bf16(void* x_bf16, int rows, int hidden, const edit::Visit& visi
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void __launch_bounds__(256)
+vit_patchify_bf16_kernel(const float* __restrict__ rgb, __nv_bfloat16* __restrict__ out, int grid_h,
+                         int grid_w, int patch_size) {
+    const int p = static_cast<int>(blockIdx.x);
+    const int n_patches = grid_h * grid_w;
+    if (p >= n_patches) return;
+    const int pr = p / grid_w;
+    const int pc = p % grid_w;
+    const int target_w = grid_w * patch_size;
+    const int hw = patch_size * patch_size;
+    const int patch_elems = 3 * hw;
+    __nv_bfloat16* const dst =
+        out + static_cast<std::size_t>(p) * static_cast<std::size_t>(patch_elems);
+    for (int i = static_cast<int>(threadIdx.x); i < patch_elems; i += 256) {
+        const int ch = i / hw;
+        const int rem = i - ch * hw;
+        const int py = rem / patch_size;
+        const int px = rem - py * patch_size;
+        const int y = pr * patch_size + py;
+        const int x = pc * patch_size + px;
+        const std::size_t rgb_idx =
+            (static_cast<std::size_t>(y) * static_cast<std::size_t>(target_w) +
+             static_cast<std::size_t>(x)) *
+                3u +
+            static_cast<std::size_t>(ch);
+        dst[i] = __float2bfloat16_rn(rgb[rgb_idx]);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+vit_add_pos_emb_bilinear_bf16_kernel(__nv_bfloat16* __restrict__ x,
+                                     const __nv_bfloat16* __restrict__ table, int grid_h,
+                                     int grid_w, int table_side, int hidden) {
+    const int p = static_cast<int>(blockIdx.x);
+    if (p >= grid_h * grid_w) return;
+    const int r = p / grid_w;
+    const int c = p % grid_w;
+
+    const float sy = (static_cast<float>(r) + 0.5f) *
+                         (static_cast<float>(table_side) / static_cast<float>(grid_h)) -
+                     0.5f;
+    const float sx = (static_cast<float>(c) + 0.5f) *
+                         (static_cast<float>(table_side) / static_cast<float>(grid_w)) -
+                     0.5f;
+    const int y0 = static_cast<int>(floorf(sy));
+    const int x0 = static_cast<int>(floorf(sx));
+    const int y1 = y0 + 1;
+    const int x1 = x0 + 1;
+    const float wy1 = sy - static_cast<float>(y0);
+    const float wy0 = 1.0f - wy1;
+    const float wx1 = sx - static_cast<float>(x0);
+    const float wx0 = 1.0f - wx1;
+
+    const float w00 = (y0 >= 0 && y0 < table_side && x0 >= 0 && x0 < table_side) ? (wy0 * wx0) : 0.0f;
+    const float w01 = (y0 >= 0 && y0 < table_side && x1 >= 0 && x1 < table_side) ? (wy0 * wx1) : 0.0f;
+    const float w10 = (y1 >= 0 && y1 < table_side && x0 >= 0 && x0 < table_side) ? (wy1 * wx0) : 0.0f;
+    const float w11 = (y1 >= 0 && y1 < table_side && x1 >= 0 && x1 < table_side) ? (wy1 * wx1) : 0.0f;
+
+    const int cy0 = max(0, min(table_side - 1, y0));
+    const int cy1 = max(0, min(table_side - 1, y1));
+    const int cx0 = max(0, min(table_side - 1, x0));
+    const int cx1 = max(0, min(table_side - 1, x1));
+
+    const __nv_bfloat16* const t00 =
+        table + static_cast<std::size_t>(cy0 * table_side + cx0) * static_cast<std::size_t>(hidden);
+    const __nv_bfloat16* const t01 =
+        table + static_cast<std::size_t>(cy0 * table_side + cx1) * static_cast<std::size_t>(hidden);
+    const __nv_bfloat16* const t10 =
+        table + static_cast<std::size_t>(cy1 * table_side + cx0) * static_cast<std::size_t>(hidden);
+    const __nv_bfloat16* const t11 =
+        table + static_cast<std::size_t>(cy1 * table_side + cx1) * static_cast<std::size_t>(hidden);
+    __nv_bfloat16* const xp = x + static_cast<std::size_t>(p) * static_cast<std::size_t>(hidden);
+
+    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += 256) {
+        float pos_v = 0.0f;
+        if (w00 != 0.0f) pos_v = fmaf(w00, __bfloat162float(t00[d]), pos_v);
+        if (w01 != 0.0f) pos_v = fmaf(w01, __bfloat162float(t01[d]), pos_v);
+        if (w10 != 0.0f) pos_v = fmaf(w10, __bfloat162float(t10[d]), pos_v);
+        if (w11 != 0.0f) pos_v = fmaf(w11, __bfloat162float(t11[d]), pos_v);
+        xp[d] = __float2bfloat16_rn(__bfloat162float(xp[d]) + pos_v);
+    }
+}
+
+__global__ void __launch_bounds__(128)
+vit_rope_2d_axial_bf16_kernel(__nv_bfloat16* __restrict__ q, __nv_bfloat16* __restrict__ k,
+                              int grid_h, int grid_w, int heads, int head_dim, float log_theta,
+                              bool interleaved_rope) {
+    const int p = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    if (p >= grid_h * grid_w || h >= heads) return;
+    const int r = p / grid_w;
+    const int c = p % grid_w;
+    const int half = head_dim >> 1;
+    const int quarter = half >> 1;
+    const int idx = static_cast<int>(threadIdx.x);
+    if (idx >= half) return;
+
+    const bool is_h = (idx >= quarter);
+    const int pair = is_h ? (idx - quarter) : idx;
+    const float pos = static_cast<float>(is_h ? (r + 1) : (c + 1));
+    const float inv_freq = expf(-log_theta * (static_cast<float>(2 * pair) / static_cast<float>(half)));
+    const float angle = pos * inv_freq;
+    float sv = 0.0f;
+    float cv = 0.0f;
+    __sincosf(angle, &sv, &cv);
+
+    const int i0 = interleaved_rope ? (2 * idx) : idx;
+    const int i1 = interleaved_rope ? (2 * idx + 1) : (idx + half);
+    const std::size_t row_off =
+        (static_cast<std::size_t>(p) * static_cast<std::size_t>(heads) +
+         static_cast<std::size_t>(h)) *
+        static_cast<std::size_t>(head_dim);
+
+    auto rotate = [&](__nv_bfloat16* ptr) {
+        const float x0 = __bfloat162float(ptr[row_off + static_cast<std::size_t>(i0)]);
+        const float x1 = __bfloat162float(ptr[row_off + static_cast<std::size_t>(i1)]);
+        ptr[row_off + static_cast<std::size_t>(i0)] = __float2bfloat16_rn(x0 * cv - x1 * sv);
+        ptr[row_off + static_cast<std::size_t>(i1)] = __float2bfloat16_rn(x1 * cv + x0 * sv);
+    };
+    rotate(q);
+    rotate(k);
+}
+
+__global__ void __launch_bounds__(128)
+vit_attn_bf16_f32accum_kernel(const __nv_bfloat16* __restrict__ q,
+                              const __nv_bfloat16* __restrict__ k,
+                              const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ out,
+                              int grid_h, int grid_w, int heads, int head_dim, int window_patches,
+                              float scale) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int q_row = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int h = static_cast<int>(blockIdx.y);
+    const int n_patches = grid_h * grid_w;
+    if (q_row >= n_patches || h >= heads) return;
+
+    const std::size_t row_stride = static_cast<std::size_t>(heads) * static_cast<std::size_t>(head_dim);
+    const std::size_t h_off = static_cast<std::size_t>(h) * static_cast<std::size_t>(head_dim);
+    const __nv_bfloat16* const qp = q + static_cast<std::size_t>(q_row) * row_stride + h_off;
+
+    const int d0 = lane;
+    const int d1 = lane + 32;
+    const int d2 = lane + 64;
+    const int d3 = lane + 96;
+    const float q0 = (d0 < head_dim) ? __bfloat162float(qp[d0]) : 0.0f;
+    const float q1 = (d1 < head_dim) ? __bfloat162float(qp[d1]) : 0.0f;
+    const float q2 = (d2 < head_dim) ? __bfloat162float(qp[d2]) : 0.0f;
+    const float q3 = (d3 < head_dim) ? __bfloat162float(qp[d3]) : 0.0f;
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    float o0 = 0.0f;
+    float o1 = 0.0f;
+    float o2 = 0.0f;
+    float o3 = 0.0f;
+
+    auto attend_k = [&](int k_row) {
+        const __nv_bfloat16* const kp = k + static_cast<std::size_t>(k_row) * row_stride + h_off;
+        const __nv_bfloat16* const vp = v + static_cast<std::size_t>(k_row) * row_stride + h_off;
+        float dot = 0.0f;
+        if (d0 < head_dim) dot = fmaf(q0, __bfloat162float(kp[d0]), dot);
+        if (d1 < head_dim) dot = fmaf(q1, __bfloat162float(kp[d1]), dot);
+        if (d2 < head_dim) dot = fmaf(q2, __bfloat162float(kp[d2]), dot);
+        if (d3 < head_dim) dot = fmaf(q3, __bfloat162float(kp[d3]), dot);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        }
+        const float score = dot * scale;
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = (m_val == -INFINITY) ? 0.0f : expf(m_val - m_new);
+        const float p_w = expf(score - m_new);
+        m_val = m_new;
+        l_val = fmaf(l_val, alpha, p_w);
+        if (d0 < head_dim) o0 = fmaf(o0, alpha, p_w * __bfloat162float(vp[d0]));
+        if (d1 < head_dim) o1 = fmaf(o1, alpha, p_w * __bfloat162float(vp[d1]));
+        if (d2 < head_dim) o2 = fmaf(o2, alpha, p_w * __bfloat162float(vp[d2]));
+        if (d3 < head_dim) o3 = fmaf(o3, alpha, p_w * __bfloat162float(vp[d3]));
+    };
+
+    if (window_patches > 0) {
+        const int qr = q_row / grid_w;
+        const int qc = q_row % grid_w;
+        const int r0 = (qr / window_patches) * window_patches;
+        const int c0 = (qc / window_patches) * window_patches;
+        const int r1 = min(grid_h, r0 + window_patches);
+        const int c1 = min(grid_w, c0 + window_patches);
+        for (int kr = r0; kr < r1; ++kr) {
+            const int row_base = kr * grid_w;
+            for (int kc = c0; kc < c1; ++kc) {
+                attend_k(row_base + kc);
+            }
+        }
+    } else {
+        for (int k_row = 0; k_row < n_patches; ++k_row) {
+            attend_k(k_row);
+        }
+    }
+
+    const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    __nv_bfloat16* const op = out + static_cast<std::size_t>(q_row) * row_stride + h_off;
+    if (d0 < head_dim) op[d0] = __float2bfloat16_rn(o0 * inv_l);
+    if (d1 < head_dim) op[d1] = __float2bfloat16_rn(o1 * inv_l);
+    if (d2 < head_dim) op[d2] = __float2bfloat16_rn(o2 * inv_l);
+    if (d3 < head_dim) op[d3] = __float2bfloat16_rn(o3 * inv_l);
+}
+
+__global__ void __launch_bounds__(256)
+vit_pixel_shuffle_2x2_bf16_kernel(const __nv_bfloat16* __restrict__ src,
+                                  __nv_bfloat16* __restrict__ dst, int grid_h, int grid_w,
+                                  int hidden) {
+    const int merged_h = grid_h >> 1;
+    const int merged_w = grid_w >> 1;
+    const int mp = static_cast<int>(blockIdx.x);
+    if (mp >= merged_h * merged_w) return;
+    const int mr = mp / merged_w;
+    const int mc = mp % merged_w;
+    const int out_dim = hidden * 4;
+    __nv_bfloat16* const dp = dst + static_cast<std::size_t>(mp) * static_cast<std::size_t>(out_dim);
+    const __nv_bfloat16* const s00 =
+        src + static_cast<std::size_t>((mr * 2 + 0) * grid_w + (mc * 2 + 0)) *
+                  static_cast<std::size_t>(hidden);
+    const __nv_bfloat16* const s01 =
+        src + static_cast<std::size_t>((mr * 2 + 0) * grid_w + (mc * 2 + 1)) *
+                  static_cast<std::size_t>(hidden);
+    const __nv_bfloat16* const s10 =
+        src + static_cast<std::size_t>((mr * 2 + 1) * grid_w + (mc * 2 + 0)) *
+                  static_cast<std::size_t>(hidden);
+    const __nv_bfloat16* const s11 =
+        src + static_cast<std::size_t>((mr * 2 + 1) * grid_w + (mc * 2 + 1)) *
+                  static_cast<std::size_t>(hidden);
+    for (int c = static_cast<int>(threadIdx.x); c < hidden; c += 256) {
+        dp[c * 4 + 0] = s00[c];
+        dp[c * 4 + 1] = s01[c];
+        dp[c * 4 + 2] = s10[c];
+        dp[c * 4 + 3] = s11[c];
+    }
+}
+
+}  // namespace
+
+void vit_patchify_bf16(const float* rgb_norm_f32, void* patches_bf16, int grid_h, int grid_w,
+                       int patch_size, Stream stream) {
+    const int n_patches = grid_h * grid_w;
+    if (n_patches <= 0) return;
+    SEPPIA_CHECK(rgb_norm_f32 != nullptr && patches_bf16 != nullptr && patch_size > 0,
+                 "muse_glimmer::vit_patchify_bf16: invalid args");
+    vit_patchify_bf16_kernel<<<static_cast<unsigned>(n_patches), 256, 0,
+                               static_cast<cudaStream_t>(stream)>>>(
+        rgb_norm_f32, static_cast<__nv_bfloat16*>(patches_bf16), grid_h, grid_w, patch_size);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void vit_add_pos_emb_bilinear_bf16(void* x_bf16, const void* pos_table_bf16, int grid_h, int grid_w,
+                                   int table_side, int hidden, Stream stream) {
+    const int n_patches = grid_h * grid_w;
+    if (n_patches <= 0) return;
+    SEPPIA_CHECK(x_bf16 != nullptr && pos_table_bf16 != nullptr && table_side > 0 && hidden > 0,
+                 "muse_glimmer::vit_add_pos_emb_bilinear_bf16: invalid args");
+    vit_add_pos_emb_bilinear_bf16_kernel<<<static_cast<unsigned>(n_patches), 256, 0,
+                                           static_cast<cudaStream_t>(stream)>>>(
+        static_cast<__nv_bfloat16*>(x_bf16), static_cast<const __nv_bfloat16*>(pos_table_bf16),
+        grid_h, grid_w, table_side, hidden);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void vit_rope_2d_axial_bf16(void* q_bf16, void* k_bf16, int grid_h, int grid_w, int heads,
+                            int head_dim, float rope_theta, bool interleaved_rope, Stream stream) {
+    const int n_patches = grid_h * grid_w;
+    if (n_patches <= 0) return;
+    SEPPIA_CHECK(q_bf16 != nullptr && k_bf16 != nullptr && heads > 0 && head_dim > 0 &&
+                     (head_dim % 4) == 0 && head_dim <= 256 && rope_theta > 0.0f,
+                 "muse_glimmer::vit_rope_2d_axial_bf16: invalid args");
+    const dim3 grid(static_cast<unsigned>(n_patches), static_cast<unsigned>(heads));
+    vit_rope_2d_axial_bf16_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<__nv_bfloat16*>(q_bf16), static_cast<__nv_bfloat16*>(k_bf16), grid_h, grid_w,
+        heads, head_dim, std::log(rope_theta), interleaved_rope);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void vit_attn_bf16_f32accum(const void* q_bf16, const void* k_bf16, const void* v_bf16,
+                            void* out_bf16, int grid_h, int grid_w, int heads, int head_dim,
+                            int window_patches, Stream stream) {
+    const int n_patches = grid_h * grid_w;
+    if (n_patches <= 0) return;
+    SEPPIA_CHECK(q_bf16 != nullptr && k_bf16 != nullptr && v_bf16 != nullptr &&
+                     out_bf16 != nullptr && heads > 0 && head_dim > 0 && head_dim <= 128,
+                 "muse_glimmer::vit_attn_bf16_f32accum: invalid args");
+    const dim3 grid(static_cast<unsigned>((n_patches + 3) / 4), static_cast<unsigned>(heads));
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    vit_attn_bf16_f32accum_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(q_bf16), static_cast<const __nv_bfloat16*>(k_bf16),
+        static_cast<const __nv_bfloat16*>(v_bf16), static_cast<__nv_bfloat16*>(out_bf16), grid_h,
+        grid_w, heads, head_dim, window_patches, scale);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void vit_pixel_shuffle_2x2_bf16(const void* src_bf16, void* dst_bf16, int grid_h, int grid_w,
+                                int hidden, Stream stream) {
+    if (grid_h <= 0 || grid_w <= 0) return;
+    SEPPIA_CHECK(src_bf16 != nullptr && dst_bf16 != nullptr && (grid_h % 2) == 0 &&
+                     (grid_w % 2) == 0 && hidden > 0,
+                 "muse_glimmer::vit_pixel_shuffle_2x2_bf16: invalid args");
+    const int merged = (grid_h / 2) * (grid_w / 2);
+    vit_pixel_shuffle_2x2_bf16_kernel<<<static_cast<unsigned>(merged), 256, 0,
+                                        static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16), static_cast<__nv_bfloat16*>(dst_bf16), grid_h,
+        grid_w, hidden);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace seppia::models::muse_glimmer::kernels_mg

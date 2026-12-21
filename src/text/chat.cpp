@@ -658,6 +658,16 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
     if (data->image_placeholder_id < 0) {
         data->image_placeholder_id = dialect.fallback_image_placeholder_id;
     }
+    if (!dialect.image_start.empty()) {
+        if (const auto id = tok.token_id(dialect.image_start)) {
+            data->image_start_id = *id;
+        }
+    }
+    if (!dialect.image_end.empty()) {
+        if (const auto id = tok.token_id(dialect.image_end)) {
+            data->image_end_id = *id;
+        }
+    }
 
     return ChatFormat(std::move(data));
 }
@@ -691,6 +701,8 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_path,
 const Tokenizer& ChatFormat::tokenizer() const { return data_->tokenizer; }
 const ChatDialect& ChatFormat::dialect() const noexcept { return data_->dialect; }
 int32_t ChatFormat::image_placeholder_id() const noexcept { return data_->image_placeholder_id; }
+int32_t ChatFormat::image_start_id() const noexcept { return data_->image_start_id; }
+int32_t ChatFormat::image_end_id() const noexcept { return data_->image_end_id; }
 
 std::vector<int32_t> ChatFormat::stop_ids() const {
     std::vector<int32_t> ids(data_->stop_ids.begin(), data_->stop_ids.end());

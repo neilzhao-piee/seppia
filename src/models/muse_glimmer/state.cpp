@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/internal.h"
+#include "models/muse_glimmer/vision.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -160,16 +161,18 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
     st.checkpoint_slots = std::max(0, checkpoint_slots);
     const int total_slots = st.max_slots + st.checkpoint_slots;
 
+    const bool vmm_ok = cuda::vmm_supported();
     const int res_pages = std::max(1, reserved_kv_pages);
     const int init_pages =
         std::clamp(initial_kv_pages > 0 ? initial_kv_pages : res_pages, 1, res_pages);
     st.max_kv_pages = res_pages;
-    st.mapped_kv_pages = init_pages;
+    st.init_mapped_pages = vmm_ok ? init_pages : res_pages;
+    st.mapped_kv_pages = st.init_mapped_pages;
     st.max_ctx = std::max(max_ctx_tokens, res_pages * pt);
-    st.mapped_ctx = init_pages * pt;
+    st.mapped_ctx = st.mapped_kv_pages * pt;
     st.init_mapped_ctx = st.mapped_ctx;
     st.max_pages_per_slot = math::ceil_div(st.max_ctx, pt);
-    st.kv_grow_active = cfg_.kv_grow && cuda::vmm_supported() && (init_pages < res_pages);
+    st.kv_grow_active = cfg_.kv_grow && vmm_ok && (st.init_mapped_pages < res_pages);
     ++st.kv_generation;
 
     const KvLayerBytes page_b = single_full_layer_kv_bytes(fmt, pt, arch);
@@ -199,6 +202,22 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         CUDA_CHECK(cudaMemsetAsync(p, 0, res_b, stream_.get()));
         return p;
     };
+
+    for (int f = 0; f < kv::k_max_full_visits; ++f) {
+        st.kv_k_heaps[static_cast<std::size_t>(f)] = cuda::Heap{};
+        st.kv_v_heaps[static_cast<std::size_t>(f)] = cuda::Heap{};
+        st.kv_aux_heaps[static_cast<std::size_t>(f)] = cuda::Heap{};
+        st.kv_k[f] = nullptr;
+        st.kv_v[f] = nullptr;
+        st.kv_aux[f] = nullptr;
+    }
+    st.kv_fixed_arena = cuda::Arena{};
+    st.swa_ring_arena = cuda::Arena{};
+    st.swa_stash_arena = cuda::Arena{};
+    st.slot_meta_arena = cuda::Arena{};
+    st.fixed_io_arena = cuda::Arena{};
+    st.decode_scratch = cuda::Arena{};
+    st.prefill_chunk_cap = 0;
 
     for (int f = 0; f < st.num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
@@ -322,6 +341,8 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         const std::size_t btok_off = model::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
         const std::size_t bsl_off =
             model::bump_offset(mb, k_max_active_slots * sizeof(kernels::SlotInput));
+        const std::size_t btree_off =
+            model::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
         const int bl_rows =
             st.max_slots > 1
                 ? std::clamp(std::max({st.max_slots, max_verify_rows, k_max_decode_m}),
@@ -336,6 +357,7 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         st.dev_block_tables = reinterpret_cast<int32_t*>(base + bt_off);
         st.dev_batch_tokens = reinterpret_cast<int32_t*>(base + btok_off);
         st.dev_batch_slots = reinterpret_cast<kernels::SlotInput*>(base + bsl_off);
+        st.dev_batch_slot_trees = reinterpret_cast<kernels::TreeSpec*>(base + btree_off);
         st.dev_batch_logits = reinterpret_cast<float*>(base + blog_off);
         st.batch_logits_rows = bl_rows;
     }
@@ -417,6 +439,7 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             math::align_up(sizeof(kernels::head::AcceptResult), k_align) +
             math::align_up(sizeof(kernels::TreeCommit), k_align) +
             math::align_up(sizeof(int32_t) * kernels::k_max_commit_tokens, k_align) +
+            math::align_up(sizeof(kernels::TreeSpec) * kernels::k_max_batch_tree_slots, k_align) +
             math::align_up(static_cast<std::size_t>(k_max_decode_m) *
                                static_cast<std::size_t>(st.bitmask_stride_words) *
                                sizeof(uint32_t),
@@ -437,6 +460,8 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         hp += math::align_up(sizeof(kernels::TreeCommit), k_align);
         st.host_tree_emitted_pinned = reinterpret_cast<int32_t*>(hp);
         hp += math::align_up(sizeof(int32_t) * kernels::k_max_commit_tokens, k_align);
+        st.host_batch_slot_trees_pinned = reinterpret_cast<kernels::TreeSpec*>(hp);
+        hp += math::align_up(sizeof(kernels::TreeSpec) * kernels::k_max_batch_tree_slots, k_align);
         st.host_bitmask_pinned = reinterpret_cast<uint32_t*>(hp);
         hp += math::align_up(static_cast<std::size_t>(k_max_decode_m) *
                                  static_cast<std::size_t>(st.bitmask_stride_words) *
@@ -509,6 +534,9 @@ BatchSpec Runtime::batch_spec() const noexcept {
         .spec_verify_row_bytes = models::Sampler::per_verify_row_bytes(model_.vocab_size),
         .packed_prefill_cap_tokens = 0,
         .has_offloaded_experts = false,
+        .supports_device_drafts = (weights_ != nullptr && !weights_->embed_on_host),
+        .supports_batch_trees = (weights_ != nullptr && !weights_->embed_on_host &&
+                                 st.dev_batch_slot_trees != nullptr),
     };
 }
 
@@ -560,23 +588,69 @@ void Runtime::ensure_prefill_taps_cap(int rows) {
 int Runtime::grow_kv_pages(int target_pages) {
     State& st = *state_;
     target_pages = std::clamp(target_pages, 1, st.max_kv_pages);
-    if (target_pages <= st.mapped_kv_pages) return st.mapped_kv_pages;
+    if (target_pages <= st.mapped_kv_pages || st.num_full == 0 ||
+        st.kv_k_heaps[0].is_fallback()) {
+        return st.mapped_kv_pages;
+    }
+    const int prev_pages = st.mapped_kv_pages;
     const KvLayerBytes page_b =
         single_full_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, weights_->arch);
+    const std::size_t prev_k = static_cast<std::size_t>(prev_pages) * page_b.k;
+    const std::size_t prev_v = static_cast<std::size_t>(prev_pages) * page_b.v;
+    const std::size_t prev_aux = static_cast<std::size_t>(prev_pages) * page_b.aux;
     const std::size_t target_k = static_cast<std::size_t>(target_pages) * page_b.k;
     const std::size_t target_v = static_cast<std::size_t>(target_pages) * page_b.v;
     const std::size_t target_aux = static_cast<std::size_t>(target_pages) * page_b.aux;
-    for (int f = 0; f < st.num_full; ++f) {
-        const auto fi = static_cast<std::size_t>(f);
-        const std::size_t chunk =
-            std::max<std::size_t>(st.kv_k_heaps[fi].granularity_bytes(), std::size_t{2} << 20);
-        grow_and_zero_heap(st.kv_k_heaps[fi], st.kv_k[fi], target_k, chunk, stream_.get(),
-                           &st.kv_reservoir);
-        grow_and_zero_heap(st.kv_v_heaps[fi], st.kv_v[fi], target_v, chunk, stream_.get(),
-                           &st.kv_reservoir);
-        grow_and_zero_heap(st.kv_aux_heaps[fi], st.kv_aux[fi], target_aux, chunk, stream_.get(),
-                           &st.kv_reservoir);
+
+    const std::size_t delta_bytes =
+        static_cast<std::size_t>(st.num_full) *
+        ((target_k - prev_k) + (target_v - prev_v) + (target_aux - prev_aux));
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+        if (free_bytes < cfg_.vram_floor_bytes + delta_bytes) {
+            perf::state().note("kv_grow_vram_floor",
+                               "muse_glimmer: kv grow stopped at VRAM floor");
+            return st.mapped_kv_pages;
+        }
+    } else {
+        (void)cudaGetLastError();
     }
+
+    int rolled_layers = 0;
+    try {
+        for (int f = 0; f < st.num_full; ++f) {
+            rolled_layers = f + 1;
+            const auto fi = static_cast<std::size_t>(f);
+            const std::size_t chunk =
+                std::max<std::size_t>(st.kv_k_heaps[fi].granularity_bytes(), std::size_t{2} << 20);
+            grow_and_zero_heap(st.kv_k_heaps[fi], st.kv_k[fi], target_k, chunk, stream_.get(),
+                               &st.kv_reservoir);
+            grow_and_zero_heap(st.kv_v_heaps[fi], st.kv_v[fi], target_v, chunk, stream_.get(),
+                               &st.kv_reservoir);
+            grow_and_zero_heap(st.kv_aux_heaps[fi], st.kv_aux[fi], target_aux, chunk, stream_.get(),
+                               &st.kv_reservoir);
+        }
+    } catch (...) {
+        (void)cudaGetLastError();
+        for (int f = 0; f < rolled_layers; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            if (!st.kv_k_heaps[fi].is_fallback()) {
+                (void)cuda::vmm_shrink_elastic(st.kv_k_heaps[fi], prev_k, nullptr,
+                                               &st.kv_reservoir);
+                (void)cuda::vmm_shrink_elastic(st.kv_v_heaps[fi], prev_v, nullptr,
+                                               &st.kv_reservoir);
+                if (page_b.aux > 0) {
+                    (void)cuda::vmm_shrink_elastic(st.kv_aux_heaps[fi], prev_aux, nullptr,
+                                                   &st.kv_reservoir);
+                }
+            }
+        }
+        perf::state().note("kv_grow_oom_rollback",
+                           "muse_glimmer: kv grow OOM rolled back to previous mapped pages");
+        return st.mapped_kv_pages;
+    }
+
     st.mapped_kv_pages = target_pages;
     st.mapped_ctx = target_pages * kernels::attn::k_kv_page_tokens;
     ++st.kv_generation;
@@ -587,7 +661,11 @@ int Runtime::grow_kv_pages(int target_pages) {
 int Runtime::shrink_kv_pages(int target_pages) {
     State& st = *state_;
     flush_pending_swa_if_needed(stream_.get());
-    target_pages = std::clamp(target_pages, 1, st.max_kv_pages);
+    if (st.num_full == 0 || st.kv_k_heaps[0].is_fallback()) {
+        return st.mapped_kv_pages;
+    }
+    const int min_pages = std::max(1, st.init_mapped_pages);
+    target_pages = std::clamp(target_pages, min_pages, st.max_kv_pages);
     if (target_pages >= st.mapped_kv_pages) return st.mapped_kv_pages;
     cuda::sync_setup(stream_.get());
     const KvLayerBytes page_b =
@@ -820,6 +898,7 @@ void Runtime::unpack_pages(std::span<const int32_t> page_ids, std::optional<Slot
 bool Runtime::sleep_to_ram(std::size_t ram_floor_bytes) {
     flush_pending_swa_if_needed(stream_.get());
     invalidate_step_graphs();
+    if (vision_) vision_->release_scratch();
     if (!weights_->heap.can_park_to_host()) return false;
     return weights_->heap.park_to_host(stream_.get(), ram_floor_bytes);
 }
@@ -829,7 +908,10 @@ bool Runtime::wake_from_ram() {
     return weights_->heap.restore_from_host(stream_.get());
 }
 
-void Runtime::clear_caches() { invalidate_step_graphs(); }
+void Runtime::clear_caches() {
+    invalidate_step_graphs();
+    if (vision_) vision_->release_scratch();
+}
 
 KvMemoryStats Runtime::kv_memory_stats() const noexcept {
     const State& st = *state_;

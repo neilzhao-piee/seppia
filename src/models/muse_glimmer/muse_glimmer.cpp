@@ -6,6 +6,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
 #include "models/muse_glimmer/internal.h"
+#include "models/muse_glimmer/vision.h"
 
 #include <algorithm>
 #include <memory>
@@ -56,12 +57,35 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 
     const int pt = kernels::attn::k_kv_page_tokens;
-    const int max_ctx = std::max(cfg_.max_ctx_tokens, pt);
+    const int native_max = weights_->arch.max_pos_tokens > 0 ? weights_->arch.max_pos_tokens
+                                                             : std::max(cfg_.max_ctx_tokens, pt);
+    const int max_ctx = std::clamp(cfg_.max_ctx_tokens, pt, std::max(pt, native_max));
     const int res_pages = math::ceil_div(max_ctx, pt);
     const int init_tokens =
         (cfg_.kv_grow && cuda::vmm_supported()) ? std::min(max_ctx, k_kv_grow_init_tokens) : max_ctx;
     const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
     allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
+
+    if (cfg_.vision_mode != gpu::VisionMode::off) {
+        std::optional<std::filesystem::path> vpath;
+        if (cfg_.vision_path.has_value() && !cfg_.vision_path->empty()) {
+            if (has_vision_weights(*cfg_.vision_path)) {
+                vpath = *cfg_.vision_path;
+            }
+        } else {
+            vpath = find_vision_weights(cfg_.model_path);
+        }
+        if (vpath.has_value()) {
+            const bool allow_res = (cfg_.vision_mode == gpu::VisionMode::resident);
+            vision_ = std::make_unique<VisionEncoder>(*vpath, VisionConfig{}, model_.hidden,
+                                                      cfg_.facts, paths(), stream_.get(),
+                                                      allow_res);
+        }
+    }
+}
+
+image::GridSpec Runtime::vision_grid() const noexcept {
+    return vision_ ? vision_grid_spec(vision_->config()) : vision_grid_spec();
 }
 
 Runtime::~Runtime() noexcept {
@@ -134,14 +158,14 @@ void Runtime::bind_drafter(draft::Drafter* drafter) {
 }
 
 std::size_t Runtime::finalize_reserve_bytes() const noexcept {
-    std::size_t total = 0;
-    if (cfg_.use_pruned_unembed) {
+    std::size_t total = std::size_t{256} << 20;
+    if (cfg_.use_pruned_unembed && !state_->pruned_unembed.ready) {
         total += state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
     }
     try {
         const int chunk = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, 512);
         const std::size_t need = measure_prefill_scratch_bytes(chunk);
-        const std::size_t have = state_->prefill_scratch.capacity_bytes();
+        const std::size_t have = state_->decode_scratch.capacity_bytes();
         if (need > have) total += (need - have);
     } catch (...) {
     }
