@@ -135,10 +135,16 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         if (cap >= 8) return 8;
         return 0;
     };
+    bool tree_configured = false;
+    bool tree_enabled = false;
     int configured_tree_nodes = 0;
     auto sync_tree_mode = [&](int target_nodes) noexcept {
         const bool want = tree_hw_ready && target_nodes >= 8;
-        configured_tree_nodes = want ? target_nodes : 0;
+        const int next_nodes = want ? target_nodes : 0;
+        if (tree_configured && want == tree_enabled && next_nodes == configured_tree_nodes) return;
+        tree_configured = true;
+        tree_enabled = want;
+        configured_tree_nodes = next_nodes;
         drafter.set_tree_config(draft::TreeConfig{
             .enabled = want,
             .target_nodes = configured_tree_nodes,
@@ -160,6 +166,11 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
     int pending_tree_nodes = 0;
     draft::Proposal pending_prop{};
     bool drafter_in_sync = true;
+    if (!use_taps && pos < st.max_ctx &&
+        (spec_policy == nullptr || spec_policy->should_speculate())) {
+        pending_prop = drafter.propose(anchor, pos, sampling.temperature, rng.seed + rng.counter, s);
+        have_pending_prop = true;
+    }
 
     while (stats.generated_tokens < max_new_tokens && pos < st.max_ctx) {
         if (cancel.is_requested()) {
@@ -607,12 +618,21 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             }
             drafter_in_sync = true;
         } else if (next_wants_spec) {
-            const std::span<const int32_t> verified_span(batch_toks.data(),
-                                                         static_cast<std::size_t>(committed));
-            drafter.finish_round(verified_span, nullptr,
-                                 reinterpret_cast<const uint16_t*>(st.dev_y_final), round_pos, s);
+            if (will_terminate) {
+                drafter.finish_round(
+                    std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(kept)),
+                    nullptr, reinterpret_cast<const uint16_t*>(st.dev_y_final), round_pos + 1, s);
+                have_pending_prop = false;
+            } else {
+                pending_prop = drafter.advance(
+                    std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(committed)),
+                    nullptr, reinterpret_cast<const uint16_t*>(st.dev_y_final), round_pos + 1,
+                    sampling.temperature, rng.seed + rng.counter, s);
+                have_pending_prop = true;
+            }
             drafter_in_sync = true;
         } else {
+            have_pending_prop = false;
             drafter_in_sync = false;
         }
         stats.drafter_synced = drafter_in_sync && (kept == committed);

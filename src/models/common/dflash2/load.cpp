@@ -721,7 +721,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                  "dflash2: unexpected draft scratch inflation (" +
                      std::to_string(draft_ws >> 20) + " MiB > 64 MiB)");
     std::size_t commit_ws = 0;
-    for (int cw : {1, 8, 9, 255, k_ctx_chunk_rows}) {
+    for (int cw : {1, 8, 9, 16, 63, 128, 255, k_ctx_chunk_rows}) {
         if (cw <= k_ctx_chunk_rows) {
             commit_ws = std::max(
                 commit_ws, measure_commit_scratch_bytes(cfg_, weight_format_, cw, &format_spec));

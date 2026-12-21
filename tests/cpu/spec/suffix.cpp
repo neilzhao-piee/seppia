@@ -893,6 +893,42 @@ void test_dflash2_tree_suffix_plan() {
     }
 
     {
+        draft::SuffixIndex idx64;
+        std::vector<int32_t> stream64;
+        for (int i = 0; i < 12; ++i) stream64.push_back(500 + i);
+        for (int i = 0; i < 36; ++i) stream64.push_back(7000 + i);
+        for (int i = 0; i < 12; ++i) stream64.push_back(500 + i);
+        idx64.append(0, stream64);
+
+        const TreeSuffixPlan p64 =
+            plan_tree_suffix(idx64, 8, draft::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
+        SEPPIA_TEST_EQ(p64.wide_tokens, 63);
+        SEPPIA_TEST_EQ(p64.hint.count, 0);
+        SEPPIA_TEST_EQ(probe[0], 7000);
+        SEPPIA_TEST_EQ(probe[35], 7035);
+
+        const TreeSuffixPlan p64_cap32 =
+            plan_tree_suffix(idx64, 8, 31, probe, k_mask, k_vocab);
+        SEPPIA_TEST_EQ(p64_cap32.wide_tokens, 31);
+
+        const draft::SuffixIndex idx128 = make_long_history(12, 130);
+        const TreeSuffixPlan p128 =
+            plan_tree_suffix(idx128, 8, draft::k_suffix_wide_max_tokens, probe, k_mask, k_vocab);
+        SEPPIA_TEST_EQ(p128.wide_tokens, 127);
+        SEPPIA_TEST_EQ(p128.hint.count, 0);
+        SEPPIA_TEST_EQ(probe[0], 7000);
+        SEPPIA_TEST_EQ(probe[126], 7126);
+
+        const TreeSuffixPlan p128_cap64 =
+            plan_tree_suffix(idx128, 8, 63, probe, k_mask, k_vocab);
+        SEPPIA_TEST_EQ(p128_cap64.wide_tokens, 63);
+
+        const TreeSuffixPlan p128_cap32 =
+            plan_tree_suffix(idx128, 8, 31, probe, k_mask, k_vocab);
+        SEPPIA_TEST_EQ(p128_cap32.wide_tokens, 31);
+    }
+
+    {
         seppia::test::TempDir tmp("seppia_df2_tree_short_cont");
         const auto corpus_path = tmp.child("short.bin");
         std::vector<int32_t> corpus;

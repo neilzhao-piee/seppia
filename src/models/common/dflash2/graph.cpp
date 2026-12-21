@@ -171,8 +171,21 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
         }
         return;
     }
+    if (seppia::kernels::dense::supports_native_wide_gemv(lin.w, x.rows) && !lin.has_bias()) {
+        if (!c.is_measuring()) {
+            SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                         "dflash2::linear_forward: missing gpu facts/paths");
+            seppia::kernels::dense::gemv_bf16_wide(x.data, x.rows, lin.in_features(), lin.w, y.data,
+                                                   *lin.facts, *lin.paths, c.stream);
+        }
+        return;
+    }
+    const int nvfp4_native_max_m =
+        (lin.w.nvfp4_act_mode == weights::Nvfp4ActMode::a16_only)
+            ? 128
+            : seppia::kernels::dense::k_mx_mma_max_m;
     if (!lin.has_bias() && lin.w.format == weights::DenseFormat::nvfp4 &&
-        x.rows <= k_max_batch_draft_rows) {
+        x.rows <= nvfp4_native_max_m) {
         const int strip_m = std::min(x.rows, seppia::kernels::dense::k_mx_mma_max_m);
         if (lin.facts != nullptr && lin.paths != nullptr &&
             seppia::kernels::dense::supports_block_gemm_120a(lin.w, x.rows, *lin.facts,
@@ -206,6 +219,14 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
                 }
             }
             return;
+        }
+        if (c.is_measuring()) {
+            auto mx_m_sc = c.scope();
+            gpu::Facts mf{};
+            mf.sms = 188;
+            const std::size_t mx_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
+                lin.out_features(), lin.in_features(), strip_m, mf);
+            if (mx_bytes > 0) (void)c.alloc_ws(mx_bytes);
         }
         stripped_dequant_linear_forward(lin, c, x, y);
         return;
@@ -758,12 +779,18 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 pruned_hw.rows = v.valid_vocab;
             }
             const int gemv_strip = std::min(num_pred, seppia::kernels::dense::k_max_decode_m);
+            const int mx_strip = std::min({num_pred, 16, seppia::kernels::dense::k_mx_mma_max_m});
             const auto hidden_u = static_cast<std::size_t>(hidden);
             const auto top_k_u = static_cast<std::size_t>(top_k);
-            auto logits = c.alloc<float>(gemv_strip, pruned_hw.rows);
-            auto stage_vals = c.alloc<float>(gemv_strip, k_topk_chunks * top_k);
-            auto stage_ids = c.alloc<int32_t>(gemv_strip, k_topk_chunks * top_k);
-            if (seppia::kernels::dense::supports_gemv(pruned_hw, gemv_strip)) {
+            const bool can_gemv = seppia::kernels::dense::supports_gemv(pruned_hw, gemv_strip);
+            const bool can_mx_head =
+                !can_gemv && v.lm_head.facts != nullptr && v.lm_head.paths != nullptr &&
+                seppia::kernels::dense::supports_mx_mma(pruned_hw, mx_strip, *v.lm_head.facts,
+                                                        *v.lm_head.paths);
+            if (can_gemv) {
+                auto logits = c.alloc<float>(gemv_strip, pruned_hw.rows);
+                auto stage_vals = c.alloc<float>(gemv_strip, k_topk_chunks * top_k);
+                auto stage_ids = c.alloc<int32_t>(gemv_strip, k_topk_chunks * top_k);
                 if (!c.is_measuring()) {
                     for (int m_off = 0; m_off < num_pred; m_off += gemv_strip) {
                         const int chunk = std::min(gemv_strip, num_pred - m_off);
@@ -779,15 +806,10 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                             hw.row_map);
                     }
                 }
-            } else if (pruned_hw.row_map == nullptr && v.lm_head.facts != nullptr &&
-                       v.lm_head.paths != nullptr &&
-                       seppia::kernels::dense::supports_mx_mma(
-                           pruned_hw,
-                           std::min({num_pred, gemv_strip, seppia::kernels::dense::k_mx_mma_max_m}),
-                           *v.lm_head.facts, *v.lm_head.paths)) {
-                const int mx_strip =
-                    std::min({num_pred, gemv_strip, seppia::kernels::dense::k_mx_mma_max_m});
-                auto mx_sc = c.scope();
+            } else if (can_mx_head) {
+                auto logits = c.alloc<float>(mx_strip, pruned_hw.rows);
+                auto stage_vals = c.alloc<float>(mx_strip, k_topk_chunks * top_k);
+                auto stage_ids = c.alloc<int32_t>(mx_strip, k_topk_chunks * top_k);
                 auto y_bf16 = c.alloc<__nv_bfloat16>(mx_strip, pruned_hw.rows);
                 const std::size_t mx_ws_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
                     pruned_hw.rows, hidden, mx_strip, *v.lm_head.facts, false);
@@ -814,6 +836,25 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                     }
                 }
             } else {
+                if (c.is_measuring() &&
+                    (pruned_hw.format == weights::DenseFormat::nvfp4 ||
+                     pruned_hw.format == weights::DenseFormat::mxfp8 ||
+                     pruned_hw.format == weights::DenseFormat::mxfp8_block32 ||
+                     pruned_hw.format == weights::DenseFormat::fp8_block)) {
+                    auto mx_m_sc = c.scope();
+                    (void)c.alloc<float>(mx_strip, pruned_hw.rows);
+                    (void)c.alloc<float>(mx_strip, k_topk_chunks * top_k);
+                    (void)c.alloc<int32_t>(mx_strip, k_topk_chunks * top_k);
+                    (void)c.alloc<__nv_bfloat16>(mx_strip, pruned_hw.rows);
+                    gpu::Facts mf{};
+                    mf.sms = 188;
+                    const std::size_t mx_ws_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
+                        pruned_hw.rows, hidden, mx_strip, mf, false);
+                    if (mx_ws_bytes > 0) (void)c.alloc_ws(mx_ws_bytes);
+                }
+                auto logits = c.alloc<float>(gemv_strip, pruned_hw.rows);
+                auto stage_vals = c.alloc<float>(gemv_strip, k_topk_chunks * top_k);
+                auto stage_ids = c.alloc<int32_t>(gemv_strip, k_topk_chunks * top_k);
                 const bool need_dequant =
                     pruned_hw.format != weights::DenseFormat::bf16 || pruned_hw.row_map != nullptr;
                 const int dq_strip_rows = dequant_strip_rows(pruned_hw.rows, pruned_hw.cols);
