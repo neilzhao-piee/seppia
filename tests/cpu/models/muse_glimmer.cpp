@@ -813,6 +813,268 @@ void test_concurrent_probe_and_chat_tsan() {
     }
 }
 
+std::string base64_encode_bytes(std::string_view input) {
+    static constexpr char k_b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((input.size() + 2u) / 3u) * 4u);
+    std::size_t i = 0;
+    while (i + 3u <= input.size()) {
+        const uint32_t v = (static_cast<uint32_t>(static_cast<unsigned char>(input[i])) << 16) |
+                           (static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1])) << 8) |
+                           static_cast<uint32_t>(static_cast<unsigned char>(input[i + 2]));
+        out.push_back(k_b64[(v >> 18) & 0x3Fu]);
+        out.push_back(k_b64[(v >> 12) & 0x3Fu]);
+        out.push_back(k_b64[(v >> 6) & 0x3Fu]);
+        out.push_back(k_b64[v & 0x3Fu]);
+        i += 3u;
+    }
+    const std::size_t rem = input.size() - i;
+    if (rem == 1u) {
+        const uint32_t v = static_cast<uint32_t>(static_cast<unsigned char>(input[i])) << 16;
+        out.push_back(k_b64[(v >> 18) & 0x3Fu]);
+        out.push_back(k_b64[(v >> 12) & 0x3Fu]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2u) {
+        const uint32_t v = (static_cast<uint32_t>(static_cast<unsigned char>(input[i])) << 16) |
+                           (static_cast<uint32_t>(static_cast<unsigned char>(input[i + 1])) << 8);
+        out.push_back(k_b64[(v >> 18) & 0x3Fu]);
+        out.push_back(k_b64[(v >> 12) & 0x3Fu]);
+        out.push_back(k_b64[(v >> 6) & 0x3Fu]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+text::ChatFormat make_bpe_recipient_format(const text::ChatDialect& dialect,
+                                           std::string_view chat_template) {
+    std::string tiktoken;
+    int32_t next_id = 0;
+    for (int b = 0; b < 256; ++b) {
+        const char ch = static_cast<char>(b);
+        tiktoken += base64_encode_bytes(std::string_view(&ch, 1));
+        tiktoken += ' ';
+        tiktoken += std::to_string(next_id++);
+        tiktoken += '\n';
+    }
+    constexpr std::array<std::string_view, 9> k_merged_pieces = {
+        "ass", "istant", "assistant", "to", " to", " to=user", "user", "self", "commentary",
+    };
+    for (const std::string_view piece : k_merged_pieces) {
+        tiktoken += base64_encode_bytes(piece);
+        tiktoken += ' ';
+        tiktoken += std::to_string(next_id++);
+        tiktoken += '\n';
+    }
+
+    nlohmann::json added = nlohmann::json::object();
+    for (const std::string_view tok : test::k_muse_glimmer_specials) {
+        added[std::to_string(next_id++)] = {
+            {"content", std::string(tok)},
+            {"special", true},
+        };
+    }
+    const nlohmann::json cfg = {
+        {"bos_token", "<|begin_of_text|>"},
+        {"eos_token", "<|end_of_text|>"},
+        {"added_tokens_decoder", std::move(added)},
+    };
+    text::Tokenizer tok = text::Tokenizer::from_tiktoken(tiktoken, cfg.dump());
+    return text::ChatFormat::from_parts(std::move(tok), std::string(chat_template), dialect);
+}
+
+struct StreamedOutput {
+    std::string reasoning;
+    std::string content;
+    text::Completion final_result;
+};
+
+StreamedOutput run_stream_tokens(const text::ChatFormat& fmt,
+                                 std::span<const int32_t> token_ids,
+                                 std::span<const int32_t> prefill_ids = {}) {
+    text::StreamParser parser = fmt.parser(prefill_ids);
+    StreamedOutput out;
+    std::vector<text::Delta> deltas;
+    for (const int32_t id : token_ids) {
+        deltas.clear();
+        parser.feed(id, deltas);
+        for (const text::Delta& d : deltas) {
+            out.reasoning += d.reasoning_content;
+            out.content += d.content;
+        }
+    }
+    deltas.clear();
+    parser.finish(deltas);
+    for (const text::Delta& d : deltas) {
+        out.reasoning += d.reasoning_content;
+        out.content += d.content;
+    }
+    out.final_result = parser.result();
+    return out;
+}
+
+void test_recipient_turn_open_and_no_thinking_prefill() {
+    using Json = nlohmann::ordered_json;
+
+    const text::ChatFormat byte_fmt = test::make_muse_glimmer_chat_format();
+    const text::ChatFormat bpe_fmt =
+        make_bpe_recipient_format(mg::chat_dialect(), test::k_muse_glimmer_chat_template);
+
+    for (const text::ChatFormat* fmt_ptr : {&byte_fmt, &bpe_fmt}) {
+        const text::ChatFormat& fmt = *fmt_ptr;
+        const std::vector<int32_t> no_think_ids = fmt.no_thinking_prefill();
+        const std::string no_think_text = fmt.decode(no_think_ids);
+        SEPPIA_TEST_EQ(no_think_text, std::string(" to=user<|message|>"));
+        SEPPIA_TEST_EQ(std::string("<|start|>assistant") + no_think_text,
+                       std::string("<|start|>assistant to=user<|message|>"));
+
+        const Json msgs = Json::array({{{"role", "user"}, {"content", "What is 6 * 7?"}}});
+        text::ChatOptions opts{};
+        opts.enable_thinking = false;
+        opts.template_kwargs = Json{{"current_date", "2026-12-20"}};
+        const text::RenderedPrompt rendered = fmt.render(msgs, nullptr, opts);
+        SEPPIA_TEST_CHECK(rendered.text.ends_with("<|start|>assistant to=user<|message|>"));
+        SEPPIA_TEST_CHECK(rendered.prefill_ids == no_think_ids);
+        SEPPIA_TEST_CHECK(rendered.ids.size() >= no_think_ids.size());
+        for (std::size_t i = 0; i < no_think_ids.size(); ++i) {
+            SEPPIA_TEST_EQ(rendered.ids[rendered.ids.size() - no_think_ids.size() + i],
+                           no_think_ids[i]);
+        }
+
+        const std::vector<int32_t> think_to_answer = fmt.tokenizer().encode(
+            " to=self<|message|>6 * 7 = 42.<|eom|><|start|>assistant to=user<|message|>42<|eot|>",
+            true);
+        const text::Completion sync_ans = fmt.parse(think_to_answer);
+        SEPPIA_TEST_EQ(sync_ans.reasoning_content, std::string("6 * 7 = 42."));
+        SEPPIA_TEST_EQ(sync_ans.content, std::string("42"));
+        SEPPIA_TEST_EQ(sync_ans.finish_reason.value_or(""), std::string("stop"));
+
+        const StreamedOutput sse_ans = run_stream_tokens(fmt, think_to_answer);
+        SEPPIA_TEST_EQ(sse_ans.reasoning, std::string("6 * 7 = 42."));
+        SEPPIA_TEST_EQ(sse_ans.content, std::string("42"));
+        SEPPIA_TEST_EQ(sse_ans.final_result.content, std::string("42"));
+
+        const std::vector<int32_t> post_tool_answer = fmt.tokenizer().encode(
+            " to=self<|message|>Weather received.<|eom|><|start|>assistant to=user<|message|>"
+            "The weather in Tokyo is 22C.<|eot|>",
+            true);
+        const StreamedOutput post_tool = run_stream_tokens(fmt, post_tool_answer);
+        SEPPIA_TEST_EQ(post_tool.reasoning, std::string("Weather received."));
+        SEPPIA_TEST_EQ(post_tool.content, std::string("The weather in Tokyo is 22C."));
+        SEPPIA_TEST_EQ(post_tool.final_result.content, std::string("The weather in Tokyo is 22C."));
+
+        const std::vector<int32_t> think_to_tool = fmt.tokenizer().encode(
+            " to=self<|message|>Check Tokyo.<|eom|><|start|>assistant "
+            "to=functions.get_weather<|message|>"
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"get_weather\">\n"
+            "<atem:parameter name=\"city\">Tokyo</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls><|eom|><|eot|>",
+            true);
+        const StreamedOutput tool_out = run_stream_tokens(fmt, think_to_tool);
+        SEPPIA_TEST_EQ(tool_out.reasoning, std::string("Check Tokyo."));
+        SEPPIA_TEST_EQ(tool_out.content, std::string(""));
+        SEPPIA_TEST_EQ(tool_out.final_result.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(tool_out.final_result.tool_calls[0].name, std::string("get_weather"));
+        SEPPIA_TEST_EQ(Json::parse(tool_out.final_result.tool_calls[0].arguments).at("city")
+                           .get<std::string>(),
+                       std::string("Tokyo"));
+        SEPPIA_TEST_EQ(tool_out.final_result.finish_reason.value_or(""), std::string("tool_calls"));
+    }
+
+    {
+        const text::Tokenizer& tok = bpe_fmt.tokenizer();
+        const int32_t eom = *tok.token_id("<|eom|>");
+        const int32_t start = *tok.token_id("<|start|>");
+        const int32_t msg = *tok.token_id("<|message|>");
+        const int32_t eot = *tok.token_id("<|eot|>");
+        const auto find_vocab_id = [&](std::string_view piece) -> int32_t {
+            for (std::size_t idx = 0; idx < tok.vocab_size(); ++idx) {
+                const auto id = static_cast<int32_t>(idx);
+                if (tok.token_bytes_view(id) == piece) return id;
+            }
+            throw std::runtime_error("missing vocab piece");
+        };
+        const int32_t tok_ass = find_vocab_id("ass");
+        const int32_t tok_istant = find_vocab_id("istant");
+        const int32_t tok_to_user = find_vocab_id(" to=user");
+
+        std::vector<int32_t> split_role_ids = tok.encode(" to=self<|message|>step", true);
+        split_role_ids.push_back(eom);
+        split_role_ids.push_back(start);
+        split_role_ids.push_back(tok_ass);
+        split_role_ids.push_back(tok_istant);
+        split_role_ids.push_back(tok_to_user);
+        split_role_ids.push_back(msg);
+        for (const int32_t id : tok.encode("42", false)) split_role_ids.push_back(id);
+        split_role_ids.push_back(eot);
+
+        const StreamedOutput split_sse = run_stream_tokens(bpe_fmt, split_role_ids);
+        SEPPIA_TEST_EQ(split_sse.reasoning, std::string("step"));
+        SEPPIA_TEST_EQ(split_sse.content, std::string("42"));
+        SEPPIA_TEST_EQ(split_sse.final_result.content, std::string("42"));
+    }
+
+    {
+        text::ChatDialect json_tool_dialect = mg::chat_dialect();
+        json_tool_dialect.tool_framing = text::ToolFraming::structured_channel;
+        json_tool_dialect.tool_open = {};
+        json_tool_dialect.tool_close = {};
+        json_tool_dialect.tag_tools = {};
+        const text::ChatFormat json_tool_fmt = make_bpe_recipient_format(
+            json_tool_dialect, "<|start|>user<|message|>{{ messages[0].content }}<|eot|><|start|>assistant");
+        const std::vector<int32_t> ids = json_tool_fmt.tokenizer().encode(
+            " to=self<|message|>Plan.<|eom|><|start|>assistant to=functions.get_weather<|message|>"
+            R"({"arguments":{"city":"Tokyo"}})"
+            "<|eom|><|eot|>",
+            true);
+        const StreamedOutput out = run_stream_tokens(json_tool_fmt, ids);
+        SEPPIA_TEST_EQ(out.reasoning, std::string("Plan."));
+        SEPPIA_TEST_EQ(out.content, std::string(""));
+        SEPPIA_TEST_EQ(out.final_result.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(out.final_result.tool_calls[0].name, std::string("functions.get_weather"));
+        SEPPIA_TEST_EQ(Json::parse(out.final_result.tool_calls[0].arguments)
+                           .at("city")
+                           .get<std::string>(),
+                       std::string("Tokyo"));
+    }
+
+    {
+        const text::ChatFormat trailing_space_fmt = make_bpe_recipient_format(
+            mg::chat_dialect(),
+            "<|start|>user<|message|>{{ messages[0].content }}<|eot|><|start|>assistant ");
+        const Json msgs = Json::array({{{"role", "user"}, {"content", "Hi"}}});
+        text::ChatOptions opts{};
+        opts.enable_thinking = false;
+        const text::RenderedPrompt rendered = trailing_space_fmt.render(msgs, nullptr, opts);
+        SEPPIA_TEST_CHECK(rendered.text.ends_with("<|start|>assistant to=user<|message|>"));
+        SEPPIA_TEST_CHECK(rendered.text.find("assistant  to=") == std::string::npos);
+        const auto& nt = trailing_space_fmt.no_thinking_prefill();
+        SEPPIA_TEST_CHECK(rendered.ids.size() >= nt.size());
+        for (std::size_t i = 0; i < nt.size(); ++i) {
+            SEPPIA_TEST_EQ(rendered.ids[rendered.ids.size() - nt.size() + i], nt[i]);
+        }
+    }
+
+    {
+        const auto check_fallback = [&](std::string_view raw, std::string_view expected_content) {
+            const std::vector<int32_t> ids = bpe_fmt.tokenizer().encode(std::string(raw), true);
+            const StreamedOutput out = run_stream_tokens(bpe_fmt, ids);
+            SEPPIA_TEST_EQ(out.content, std::string(expected_content));
+            SEPPIA_TEST_EQ(out.final_result.content, std::string(expected_content));
+        };
+        check_fallback("<|start|>Hello world<|eot|>", "Hello world");
+        check_fallback("<|start|>assistant<|eot|>", "assistant");
+        check_fallback("<|start|>!hello<|eot|>", "!hello");
+        check_fallback("<|start|>\xF0\x9F\x8E\x89hello<|eot|>", "\xF0\x9F\x8E\x89hello");
+        check_fallback("<|start|>to=user<|message|>direct<|eot|>", "direct");
+        check_fallback("<|start|> to=user<|message|>spaced<|eot|>", "spaced");
+        check_fallback("<|start|>tool to=user<|message|>role_t<|eot|>", "role_t");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -822,6 +1084,7 @@ int main() {
         test_hf_canonical_legacy_and_gguf_names();
         test_jinja_sameas_and_unique();
         test_verbatim_chat_template_and_prompt_metadata();
+        test_recipient_turn_open_and_no_thinking_prefill();
         test_concurrent_probe_and_chat_tsan();
     });
 }

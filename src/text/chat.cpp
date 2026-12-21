@@ -635,7 +635,7 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
             resolve_optional_id(tok, dialect.tool_open, data->tool_open_id);
             resolve_optional_id(tok, dialect.tool_close, data->tool_close_id);
             if (!dialect.text_channel.empty() && !dialect.message_sep.empty()) {
-                std::string trigger(detail::lstrip_ascii_spaces(dialect.recipient_prefix));
+                std::string trigger(dialect.recipient_prefix);
                 trigger.append(dialect.text_channel);
                 trigger.append(dialect.message_sep);
                 data->trigger_sequence = tok.encode(trigger, true);
@@ -978,29 +978,32 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
             }
             break;
         case ChatFraming::recipient_header: {
-            const auto needs_recipient_space = [&]() noexcept {
-                if (rendered.text.empty() || d.recipient_prefix.empty() ||
-                    d.recipient_prefix.front() != ' ') {
-                    return false;
-                }
-                const unsigned char tail = static_cast<unsigned char>(rendered.text.back());
-                return (tail >= 'a' && tail <= 'z') || (tail >= 'A' && tail <= 'Z') ||
-                       (tail >= '0' && tail <= '9') || tail == '_';
+            const auto has_trailing_ascii_space = [](std::string_view text) noexcept {
+                if (text.empty()) return false;
+                const char tail = text.back();
+                return tail == ' ' || tail == '\t' || tail == '\r' || tail == '\n';
             };
+            const bool strip_leading_space =
+                rendered.text.empty() || has_trailing_ascii_space(rendered.text);
             if (options.constrain_json && !d.structured_output_header.empty() &&
                 !passthrough_thinking_on) {
-                if (needs_recipient_space() && d.structured_output_header.front() != ' ') {
+                if (!strip_leading_space && !d.recipient_prefix.empty() &&
+                    d.recipient_prefix.front() == ' ' &&
+                    d.structured_output_header.front() != ' ') {
                     append_structural(rendered, " ");
                 }
-                append_structural(rendered, d.structured_output_header);
+                append_structural(rendered,
+                                  strip_leading_space
+                                      ? detail::lstrip_ascii_spaces(d.structured_output_header)
+                                      : d.structured_output_header);
                 prompt.prefill_ids = data_->structured_trigger_sequence;
                 appended_gen_prompt = true;
             } else if (!passthrough_thinking_on && !options.force_tool_call && !has_tools &&
                        !data_->trigger_sequence.empty()) {
                 append_structural(rendered,
-                                  needs_recipient_space()
-                                      ? d.recipient_prefix
-                                      : detail::lstrip_ascii_spaces(d.recipient_prefix));
+                                  strip_leading_space
+                                      ? detail::lstrip_ascii_spaces(d.recipient_prefix)
+                                      : d.recipient_prefix);
                 append_structural(rendered, d.text_channel);
                 append_structural(rendered, d.message_sep);
                 prompt.prefill_ids = no_thinking_prefill();
