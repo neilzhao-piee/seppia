@@ -268,34 +268,54 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                         static_cast<std::byte*>(st.swa_v_ring[si]) +
                         static_cast<int64_t>(slot_id) * st.swa_ring_slot_stride_bytes;
 
-                    if (!is_prefill && active_rows == 1 && !defer_swa) {
+                    if (!is_prefill && active_rows <= kernels::attn::k_gqa_max_m) {
                         const std::size_t ws_b =
-                            kernels::attn::gqa_decode_scratch_bytes(1, gqa_shape);
+                            kernels::attn::gqa_decode_scratch_bytes(active_rows, gqa_shape);
                         auto ws = c.alloc_ws(ws_b);
                         if (!c.is_measuring()) {
-                            kernels_mg::swa_ring_write_one(
-                                k_buf.data, v_buf.data, k_ring_slot, v_ring_slot, pos0, pos_dev,
-                                win, arch.kv_heads, arch.head_dim, c.stream);
+                            const bool use_overlay = defer_swa || (active_rows > 1);
+                            if (!use_overlay) {
+                                kernels_mg::swa_ring_write_one(
+                                    k_buf.data, v_buf.data, k_ring_slot, v_ring_slot, pos0, pos_dev,
+                                    win, arch.kv_heads, arch.head_dim, c.stream);
+                            }
                             kernels::attn::GqaDecode gd{};
                             gd.q = q_buf.data;
                             gd.gate = gate_ptr;
                             gd.gate_head_stride = arch.head_dim;
                             gd.gate_row_stride = gate_row_stride;
-                            gd.m = 1;
+                            gd.m = active_rows;
                             gd.format = kv::Format::bf16;
                             gd.k_cache = k_ring_slot;
                             gd.v_cache = v_ring_slot;
+                            gd.k_win = use_overlay ? k_buf.data : nullptr;
+                            gd.v_win = use_overlay ? v_buf.data : nullptr;
                             gd.pos0 = pos0;
                             gd.pos_dev = pos_dev;
-                            gd.max_ctx_tokens = win;
+                            gd.max_ctx_tokens = win + active_rows - 1;
                             gd.scale = attn_scale;
                             gd.scratch = ws.data;
                             gd.scratch_bytes = ws.bytes;
                             gd.out = attn_out.data;
+                            gd.tree_attn_mask = tree_mask_dev;
                             gd.shape = gqa_shape;
                             gd.sms = cfg_.facts.sms;
                             gd.window = win;
                             (void)kernels::attn::gqa_decode(gd, c.stream);
+                            if (defer_swa) {
+                                const std::size_t kv_bytes =
+                                    static_cast<std::size_t>(active_rows) *
+                                    static_cast<std::size_t>(kv_dim) * sizeof(uint16_t);
+                                CUDA_CHECK(cudaMemcpyAsync(st.swa_k_stash[si], k_buf.data, kv_bytes,
+                                                           cudaMemcpyDeviceToDevice, c.stream));
+                                CUDA_CHECK(cudaMemcpyAsync(st.swa_v_stash[si], v_buf.data, kv_bytes,
+                                                           cudaMemcpyDeviceToDevice, c.stream));
+                            } else if (use_overlay) {
+                                kernels_mg::swa_ring_commit_range(
+                                    k_buf.data, v_buf.data, k_ring_slot, v_ring_slot, pos0, pos_dev,
+                                    active_rows, nullptr, win, arch.kv_heads, arch.head_dim,
+                                    c.stream);
+                            }
                         }
                     } else {
                         const int max_tail =
@@ -303,13 +323,6 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                         const int stage_rows = max_tail + active_rows;
                         auto k_stage = c.alloc<__nv_bfloat16>(stage_rows, kv_dim);
                         auto v_stage = c.alloc<__nv_bfloat16>(stage_rows, kv_dim);
-                        const bool use_prefill_kernel =
-                            is_prefill || active_rows > kernels::attn::k_gqa_max_m;
-                        const std::size_t ws_b =
-                            use_prefill_kernel
-                                ? 0u
-                                : kernels::attn::gqa_decode_scratch_bytes(active_rows, gqa_shape);
-                        auto ws = ws_b > 0 ? c.alloc_ws(ws_b) : nn::Workspace{};
                         if (!c.is_measuring()) {
                             int64_t* const staged_pos =
                                 (pos_dev != nullptr) ? st.dev_swa_staged_pos : nullptr;
@@ -317,48 +330,24 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                                 k_ring_slot, v_ring_slot, k_buf.data, v_buf.data, k_stage.data,
                                 v_stage.data, pos0, pos_dev, staged_pos, active_rows, win,
                                 arch.kv_heads, arch.head_dim, c.stream);
-                            if (use_prefill_kernel) {
-                                kernels::attn::GqaPrefill gp{};
-                                gp.q = q_buf.data;
-                                gp.gate = gate_ptr;
-                                gp.gate_head_stride = arch.head_dim;
-                                gp.gate_row_stride = gate_row_stride;
-                                gp.format = kv::Format::bf16;
-                                gp.k_cache = k_stage.data;
-                                gp.v_cache = v_stage.data;
-                                gp.tokens = active_rows;
-                                gp.pos0 = (pos_dev != nullptr) ? 0 : max_tail;
-                                gp.pos_dev = staged_pos;
-                                gp.kv_len = stage_rows;
-                                gp.scale = attn_scale;
-                                gp.out = attn_out.data;
-                                gp.shape = gqa_shape;
-                                gp.cc = cc;
-                                gp.window = win;
-                                kernels::attn::gqa_prefill(gp, c.stream);
-                            } else {
-                                kernels::attn::GqaDecode gd{};
-                                gd.q = q_buf.data;
-                                gd.gate = gate_ptr;
-                                gd.gate_head_stride = arch.head_dim;
-                                gd.gate_row_stride = gate_row_stride;
-                                gd.m = active_rows;
-                                gd.format = kv::Format::bf16;
-                                gd.k_cache = k_stage.data;
-                                gd.v_cache = v_stage.data;
-                                gd.pos0 = max_tail;
-                                gd.pos_dev = staged_pos;
-                                gd.max_ctx_tokens = stage_rows;
-                                gd.scale = attn_scale;
-                                gd.scratch = ws.data;
-                                gd.scratch_bytes = ws.bytes;
-                                gd.out = attn_out.data;
-                                gd.tree_attn_mask = tree_mask_dev;
-                                gd.shape = gqa_shape;
-                                gd.sms = cfg_.facts.sms;
-                                gd.window = win;
-                                (void)kernels::attn::gqa_decode(gd, c.stream);
-                            }
+                            kernels::attn::GqaPrefill gp{};
+                            gp.q = q_buf.data;
+                            gp.gate = gate_ptr;
+                            gp.gate_head_stride = arch.head_dim;
+                            gp.gate_row_stride = gate_row_stride;
+                            gp.format = kv::Format::bf16;
+                            gp.k_cache = k_stage.data;
+                            gp.v_cache = v_stage.data;
+                            gp.tokens = active_rows;
+                            gp.pos0 = (pos_dev != nullptr) ? 0 : max_tail;
+                            gp.pos_dev = staged_pos;
+                            gp.kv_len = stage_rows;
+                            gp.scale = attn_scale;
+                            gp.out = attn_out.data;
+                            gp.shape = gqa_shape;
+                            gp.cc = cc;
+                            gp.window = win;
+                            kernels::attn::gqa_prefill(gp, c.stream);
                             if (defer_swa) {
                                 const std::size_t kv_bytes =
                                     static_cast<std::size_t>(active_rows) *
