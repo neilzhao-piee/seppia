@@ -158,8 +158,8 @@ jobs:
             cache_tag: "sm89"
             archs: "89"
             spill_flag: "--strict-hot"
-          - label: "sm_120a + strict spills"
-            cache_tag: "sm120a"
+          - label: "sm_120 + strict spills"
+            cache_tag: "sm120"
             archs: "120"
             spill_flag: "--strict-hot"
     steps:
