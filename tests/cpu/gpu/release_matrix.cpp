@@ -1330,9 +1330,6 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
     constexpr std::size_t k_vram_reserve = (550 + 384) * k_mib;
 
     {
-        const std::size_t target_kv_1966k =
-            static_cast<std::size_t>((1966080 + q4_spec.page_tokens - 1) / q4_spec.page_tokens) *
-            q4_spec.kv_page_bytes;
         plan::PoolPlanInput in{};
         in.spec = mg_spec;
         in.draft_caps = dflash2_caps;
@@ -1351,6 +1348,9 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
     }
 
     {
+        const std::size_t target_kv_1966k =
+            static_cast<std::size_t>((1966080 + q4_spec.page_tokens - 1) / q4_spec.page_tokens) *
+            q4_spec.kv_page_bytes;
         plan::PoolPlanInput in{};
         in.spec = q4_spec;
         in.draft_caps = dflash2_caps;

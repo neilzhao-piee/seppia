@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "seppia/gpu.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
 #include "models/muse_glimmer/internal.h"
@@ -42,6 +43,7 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
     (void)require_kv_format(cfg_.profile.precision.kv);
+    cfg_.profile.precision.paths.pdl = gpu::PdlMode::off;
 
     weights_ = load_weights_impl();
     model_ = weights_->arch.to_model_config();
@@ -82,6 +84,27 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                                                       allow_res);
         }
     }
+
+    record_perf_gates();
+}
+
+void Runtime::record_perf_gates() const noexcept {
+    const gpu::Paths& p = cfg_.profile.precision.paths;
+    auto& ps = perf::state();
+    if (!ps.decode_graph.seen.load(std::memory_order_relaxed)) {
+        ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
+    }
+    if (!ps.l2_hints.seen.load(std::memory_order_relaxed)) {
+        const bool l2_on = p.l2_hints == gpu::L2HintMode::evict_first;
+        ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
+    }
+    if (!ps.prefill_gemm_pin.seen.load(std::memory_order_relaxed)) {
+        if (p.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
+            ps.prefill_gemm_pin.hit(true);
+        } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
+            ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
+        }
+    }
 }
 
 image::GridSpec Runtime::vision_grid() const noexcept {
@@ -93,10 +116,6 @@ Runtime::~Runtime() noexcept {
         step_graphs_.clear(stream_.get());
         cuda::drain_teardown(stream_.get());
     }
-}
-
-draft::Kind Runtime::drafter_kind_for_path(const std::filesystem::path& path) const {
-    return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
 }
 
 std::size_t Runtime::kv_bytes_for(int ctx_tokens) const noexcept {

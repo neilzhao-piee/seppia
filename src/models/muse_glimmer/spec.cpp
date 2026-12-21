@@ -124,19 +124,40 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         draft::Drafter& d;
         bool active = false;
         ~TreeModeResetGuard() noexcept {
-            if (active) d.set_tree_mode(false, 0.0f, 0.95f, 4);
+            if (active) d.set_tree_config(draft::TreeConfig{.enabled = false});
         }
     } tree_mode_guard{drafter, use_taps};
-    auto sync_tree_mode = [&](bool want) noexcept {
-        drafter.set_tree_mode(want, want ? 1.25f : 0.0f, 0.95f, 4);
+    auto target_tree_nodes_for = [&](int rem_tokens, int verify_nodes) noexcept -> int {
+        if (!tree_hw_ready) return 0;
+        const int cap = std::min({k_max_decode_m, verify_nodes, rem_tokens});
+        if (cap >= 16) return 16;
+        if (cap >= 12) return 12;
+        if (cap >= 8) return 8;
+        return 0;
+    };
+    int configured_tree_nodes = 0;
+    auto sync_tree_mode = [&](int target_nodes) noexcept {
+        const bool want = tree_hw_ready && target_nodes >= 8;
+        configured_tree_nodes = want ? target_nodes : 0;
+        drafter.set_tree_config(draft::TreeConfig{
+            .enabled = want,
+            .target_nodes = configured_tree_nodes,
+            .evict_nodes = 0,
+            .temp = want ? 1.0f : 0.0f,
+            .depth_decay = 1.0f,
+            .max_width = 4,
+        });
     };
     if (use_taps) {
+        const int budget0 = drafter.max_verify_nodes();
+        const int cap0 = budget0 > 0 ? std::min(k_max_decode_m, budget0) : k_max_decode_m;
         const int rem0 = std::min(max_new_tokens - stats.generated_tokens, st.max_ctx - pos);
-        sync_tree_mode(tree_hw_ready && rem0 >= kernels::k_max_tree_nodes);
+        sync_tree_mode(target_tree_nodes_for(rem0, cap0));
         drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     }
 
     bool have_pending_prop = false;
+    int pending_tree_nodes = 0;
     draft::Proposal pending_prop{};
     bool drafter_in_sync = true;
 
@@ -188,49 +209,49 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                                  : std::min(max_verify - 1, kernels::head::k_fast_max_rows - 1);
 
         if (max_draft > 0 && fast_greedy_eligible) {
-            const bool nvfp4_no_fp4_tc =
-                cfg_.facts.cc() < 120 && !weights_->blocks.empty() &&
+            const bool is_nvfp4 =
+                !weights_->blocks.empty() &&
                 weights_->blocks[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
-            const int max_wide_rows = nvfp4_no_fp4_tc ? k_max_decode_m : k_max_step_rows;
-            if (max_wide_rows > k_max_decode_m) {
-                constexpr int k_min_wide_draft_tokens = 15;
-                const WideVerifyPolicy wide_policy{
-                    .max_decode_m = k_max_decode_m,
-                    .min_wide_draft_tokens = k_min_wide_draft_tokens,
-                    .max_wide_draft_tokens = max_wide_rows - 1,
-                    .allow_sampled = false,
-                };
-                const int wide_k = wide_policy.plan(drafter, wide_probe, max_wide_rows, rem_ctx,
-                                                    rem_gen, sampling.temperature, constraint);
-                if (wide_k >= k_min_wide_draft_tokens) {
-                    k_draft = wide_k;
-                    std::copy_n(wide_probe.data(), k_draft, draft_host.data());
-                    used_wide_suffix = true;
-                    perf::state().record_wide_suffix(true);
-                }
-            } else {
-                const int wide_k = drafter.wide_draft_tokens(wide_probe, sampling.temperature);
-                if (wide_k >= 8) {
-                    k_draft = std::min(wide_k, max_verify - 1);
-                    std::copy_n(wide_probe.data(), k_draft, draft_host.data());
-                    used_wide_suffix = true;
-                    perf::state().record_wide_suffix(true);
-                }
+            const int max_wide_rows =
+                (!is_nvfp4 || cfg_.facts.has_block_scaled_mma || cfg_.facts.has_fp8)
+                    ? k_max_step_rows
+                    : 64;
+            constexpr int k_min_wide_draft_tokens = 15;
+            const WideVerifyPolicy wide_policy{
+                .max_decode_m = k_max_decode_m,
+                .min_wide_draft_tokens = k_min_wide_draft_tokens,
+                .max_wide_draft_tokens = max_wide_rows - 1,
+                .allow_sampled = false,
+            };
+            const int wide_k = wide_policy.plan(drafter, wide_probe, max_wide_rows, rem_ctx,
+                                                rem_gen, sampling.temperature, constraint);
+            if (wide_k >= k_min_wide_draft_tokens) {
+                k_draft = wide_k;
+                std::copy_n(wide_probe.data(), k_draft, draft_host.data());
+                used_wide_suffix = true;
+                perf::state().record_wide_suffix(true);
             }
         }
 
         if (!used_wide_suffix && max_draft > 0) {
+            int prop_tree_nodes = 0;
             if (have_pending_prop) {
                 prop = pending_prop;
+                prop_tree_nodes = pending_tree_nodes;
                 have_pending_prop = false;
+                pending_tree_nodes = 0;
             } else {
+                if (use_taps) {
+                    sync_tree_mode(target_tree_nodes_for(std::min(rem_gen, rem_ctx), max_verify));
+                }
                 prop =
                     drafter.propose(anchor, pos, sampling.temperature, rng.seed + rng.counter, s);
+                prop_tree_nodes = configured_tree_nodes;
             }
-            if (tree_hw_ready && prop.tree_spec_dev != nullptr &&
-                max_verify >= kernels::k_max_tree_nodes) {
+            if (tree_hw_ready && prop.tree_spec_dev != nullptr && prop_tree_nodes >= 8 &&
+                max_verify >= prop_tree_nodes) {
                 is_tree = true;
-                k_draft = kernels::k_max_tree_nodes - 1;
+                k_draft = prop_tree_nodes - 1;
             } else if (max_linear_draft > 0) {
                 const bool can_device_handoff =
                     fast_greedy_eligible && !weights_->embed_on_host &&
@@ -252,6 +273,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             }
         } else {
             have_pending_prop = false;
+            pending_tree_nodes = 0;
         }
 
         const int m = 1 + k_draft;
@@ -563,15 +585,22 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                     std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(keep_acc)),
                     nullptr, round_taps_dev, round_pos + 1, s);
                 have_pending_prop = false;
+                pending_tree_nodes = 0;
             } else {
-                const int next_rem = std::min(max_new_tokens - (stats.generated_tokens + kept),
-                                              st.max_ctx - (round_pos + committed));
-                sync_tree_mode(tree_hw_ready && next_rem >= kernels::k_max_tree_nodes);
+                const int next_pos = round_pos + committed;
+                const int next_rem =
+                    std::min(max_new_tokens - (stats.generated_tokens + kept), st.max_ctx - next_pos);
+                int next_verify = std::min(verify_cap, next_rem);
+                if (next_pos >= 8192 && next_verify > 2) {
+                    next_verify = draft_policy.choose_solo_verify_width(next_pos, next_verify);
+                }
+                sync_tree_mode(target_tree_nodes_for(next_rem, next_verify));
                 pending_prop = drafter.advance(
                     std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(committed)),
                     nullptr, round_taps_dev, round_pos + 1, sampling.temperature,
                     rng.seed + rng.counter, s);
                 have_pending_prop = true;
+                pending_tree_nodes = configured_tree_nodes;
             }
             drafter_in_sync = true;
         } else if (next_wants_spec) {

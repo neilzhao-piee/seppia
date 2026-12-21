@@ -499,6 +499,80 @@ void test_inplace_graph_and_vram_leak(const GpuContext& ctx, Rng& rng) {
     std::printf("PASS qsa_qkv_prep_inplace_graph_0leak\n");
 }
 
+void test_interleaved_rope_qscale_warp_parity(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_tokens = 16;
+    constexpr int k_q_heads = 8;
+    constexpr int k_kv_heads = 2;
+    constexpr int k_head_dim = 128;
+    constexpr int k_q_stride = k_q_heads * k_head_dim + 2 * k_kv_heads * k_head_dim;
+    constexpr int k_q_stride_unaligned = k_q_stride + 1;
+    constexpr int k_kv_stride = k_q_stride;
+    constexpr int k_kv_stride_unaligned = k_q_stride_unaligned;
+    constexpr float k_q_scale = 0.25f;
+    constexpr float k_eps = 1e-6f;
+    constexpr float k_theta = 10000.0f;
+
+    const auto qkv_aligned = to_bf16(randn_bf16(rng, k_tokens * k_q_stride, 0.6));
+    std::vector<uint16_t> qkv_unaligned(static_cast<std::size_t>(k_tokens) * k_q_stride_unaligned,
+                                        0);
+    for (int t = 0; t < k_tokens; ++t) {
+        std::copy_n(qkv_aligned.data() + static_cast<std::size_t>(t) * k_q_stride, k_q_stride,
+                    qkv_unaligned.data() + static_cast<std::size_t>(t) * k_q_stride_unaligned);
+    }
+
+    DeviceArray<uint16_t> d_in_warp(qkv_aligned);
+    DeviceArray<uint16_t> d_in_gen(qkv_unaligned);
+    DeviceArray<uint16_t> d_q_warp(k_tokens * k_q_heads * k_head_dim);
+    DeviceArray<uint16_t> d_q_gen(k_tokens * k_q_heads * k_head_dim);
+    DeviceArray<uint8_t> d_k_warp(k_tokens * k_kv_heads * k_head_dim);
+    DeviceArray<uint8_t> d_v_warp(k_tokens * k_kv_heads * k_head_dim);
+    DeviceArray<float2> d_aux_warp(k_tokens * k_kv_heads);
+    DeviceArray<uint8_t> d_k_gen(k_tokens * k_kv_heads * k_head_dim);
+    DeviceArray<uint8_t> d_v_gen(k_tokens * k_kv_heads * k_head_dim);
+    DeviceArray<float2> d_aux_gen(k_tokens * k_kv_heads);
+
+    for (bool apply_rope : {false, true}) {
+        const hops::QsaDirectKvStore st_warp{
+            .k_cache = d_k_warp.get(),
+            .v_cache = d_v_warp.get(),
+            .aux_cache = d_aux_warp.get(),
+            .kv_fmt = kv::Format::fp8,
+            .kv_pos0 = 0,
+        };
+        const hops::QsaDirectKvStore st_gen{
+            .k_cache = d_k_gen.get(),
+            .v_cache = d_v_gen.get(),
+            .aux_cache = d_aux_gen.get(),
+            .kv_fmt = kv::Format::fp8,
+            .kv_pos0 = 0,
+        };
+        const int k_off = k_q_heads * k_head_dim;
+        const int v_off = k_off + k_kv_heads * k_head_dim;
+        hops::qsa_qkv_prep_bf16(
+            reinterpret_cast<const __nv_bfloat16*>(d_in_warp.get()), k_q_stride,
+            reinterpret_cast<const __nv_bfloat16*>(d_in_warp.get() + k_off), k_kv_stride,
+            reinterpret_cast<const __nv_bfloat16*>(d_in_warp.get() + v_off), k_kv_stride, nullptr,
+            nullptr, reinterpret_cast<__nv_bfloat16*>(d_q_warp.get()), nullptr, nullptr, k_tokens,
+            k_q_heads, k_kv_heads, k_head_dim, k_head_dim, k_eps, k_theta, 4096, nullptr,
+            apply_rope, ctx.stream.get(), nullptr, &st_warp, k_q_scale,
+            seppia::RopeKind::interleaved, k_head_dim);
+        hops::qsa_qkv_prep_bf16(
+            reinterpret_cast<const __nv_bfloat16*>(d_in_gen.get()), k_q_stride_unaligned,
+            reinterpret_cast<const __nv_bfloat16*>(d_in_gen.get() + k_off), k_kv_stride_unaligned,
+            reinterpret_cast<const __nv_bfloat16*>(d_in_gen.get() + v_off), k_kv_stride_unaligned,
+            nullptr, nullptr, reinterpret_cast<__nv_bfloat16*>(d_q_gen.get()), nullptr, nullptr,
+            k_tokens, k_q_heads, k_kv_heads, k_head_dim, k_head_dim, k_eps, k_theta, 4096, nullptr,
+            apply_rope, ctx.stream.get(), nullptr, &st_gen, k_q_scale,
+            seppia::RopeKind::interleaved, k_head_dim);
+        ctx.sync();
+        SEPPIA_TEST_CHECK((OracleCheck{"qsa_warp_interleaved_q", 1e-3, 1e-3, 1.0})(
+            bf16_download(d_q_warp), to_f64(bf16_download(d_q_gen))));
+        SEPPIA_TEST_CHECK(d_k_warp.download() == d_k_gen.download());
+        SEPPIA_TEST_CHECK(d_v_warp.download() == d_v_gen.download());
+    }
+    std::printf("PASS qsa_qkv_prep_interleaved_qscale_warp_parity\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -513,5 +587,6 @@ int main(int argc, char** argv) {
         test_zero_tokens_noop(ctx);
         test_qsa_qkv_prep_matrix(ctx, rng, fast_mode);
         test_inplace_graph_and_vram_leak(ctx, rng);
+        test_interleaved_rope_qscale_warp_parity(ctx, rng);
     });
 }

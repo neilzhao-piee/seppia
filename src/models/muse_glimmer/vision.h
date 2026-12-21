@@ -77,7 +77,7 @@ struct VisionLinearSlot {
         d.format = format;
         d.global_scale = global_scale;
         if (format == weights::DenseFormat::nvfp4) {
-            d.nvfp4_act = weights::Nvfp4ActMode::a16_only;
+            d.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
         }
         return d;
     }

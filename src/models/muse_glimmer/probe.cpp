@@ -4,6 +4,7 @@
 #include "core/gguf.h"
 #include "core/math.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/muse_glimmer/prompt.h"
@@ -359,6 +360,14 @@ ArchParams load_arch_params(const std::filesystem::path& model_path) {
     return default_arch_params();
 }
 
+namespace {
+
+draft::Kind drafter_for_path(const std::filesystem::path& path) {
+    return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
+}
+
+}  // namespace
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::muse_glimmer,
@@ -371,6 +380,16 @@ const Family& family() noexcept {
         .probe_footprint = &compute_footprint,
         .matches_json = nullptr,
         .default_sampling = &default_sampling,
+        .caps =
+            FamilyCaps{
+                .default_drafter = draft::Kind::none,
+                .default_drafter_requires_mtp = false,
+                .supports_peer_vram_experts = false,
+                .supports_ablation = true,
+                .supports_vision_resident = true,
+                .max_verify_nodes = 16,
+            },
+        .drafter_for_path = &drafter_for_path,
     };
     return k_family;
 }

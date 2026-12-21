@@ -742,6 +742,21 @@ void test_suffix_aimd() {
     SEPPIA_TEST_EQ(out[23], 2023);
     SEPPIA_TEST_EQ(draft::lookup_wide_suffix(idx, aimd, draft::k_suffix_wide_max_tokens, out, 0.0f),
                    64);
+
+    draft::SuffixIndex idx_long;
+    std::vector<int32_t> long_stream;
+    for (int i = 0; i < 12; ++i) long_stream.push_back(500 + i);
+    for (int i = 0; i < 140; ++i) long_stream.push_back(4000 + i);
+    long_stream.push_back(9997);
+    for (int i = 0; i < 12; ++i) long_stream.push_back(500 + i);
+    idx_long.append(0, long_stream);
+    draft::SuffixAimd fresh_aimd;
+    SEPPIA_TEST_EQ(
+        draft::lookup_wide_suffix(idx_long, fresh_aimd, draft::k_suffix_wide_max_tokens, out, 0.0f),
+        draft::k_suffix_wide_max_tokens);
+    SEPPIA_TEST_EQ(out[0], 4000);
+    SEPPIA_TEST_EQ(out[draft::k_suffix_wide_max_tokens - 1],
+                   4000 + draft::k_suffix_wide_max_tokens - 1);
 }
 
 void test_bind_verify_proposal() {

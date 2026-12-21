@@ -55,6 +55,7 @@ constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
     if (rows <= 2) return 2;
     if (rows <= 4) return 4;
     if (rows <= 8) return 8;
+    if (rows <= 12) return 12;
     if (rows <= 16) return 16;
     if (rows <= 24) return 24;
     if (rows <= 32) return 32;
@@ -379,7 +380,6 @@ class Runtime final : public ModelRuntime {
         return "muse-glimmer-1.5-30b";
     }
     draft::Kind default_drafter_kind() const noexcept override { return draft::Kind::none; }
-    draft::Kind drafter_kind_for_path(const std::filesystem::path& path) const override;
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
@@ -444,6 +444,7 @@ class Runtime final : public ModelRuntime {
     KvMemoryStats kv_memory_stats() const noexcept override;
 
     void flush_pending_swa_if_needed(Stream s);
+    void record_perf_gates() const noexcept;
     void invalidate_step_graphs() noexcept { step_graphs_.clear(); }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }

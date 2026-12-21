@@ -70,16 +70,18 @@ bool can_fp8_a16_forward(const nn::Linear& lin, int rows) noexcept {
 
 void fp8_a16_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
                      nn::Tensor<__nv_bfloat16> y) {
-    SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
-                 "dflash2::fp8_a16_forward: missing gpu facts/paths");
+    const gpu::Facts measure_facts{};
+    const gpu::Facts& facts = lin.facts != nullptr ? *lin.facts : measure_facts;
     const int max_strip = seppia::kernels::dense::k_fp8_a16_max_m;
     const int strip_m = std::min(x.rows, max_strip);
     const std::size_t ws_bytes = seppia::kernels::dense::fp8_a16_scratch_bytes(
-        lin.w.rows, lin.w.cols, strip_m, *lin.facts);
+        lin.w.rows, lin.w.cols, strip_m, facts);
     auto ws_sc = c.scope();
     auto ws = ws_bytes > 0 ? c.alloc_ws(ws_bytes) : nn::Workspace{};
     const seppia::kernels::dense::Fp8A16Workspace fws{ws.data, ws.bytes};
     if (!c.is_measuring()) {
+        SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                     "dflash2::fp8_a16_forward: missing gpu facts/paths");
         for (int off = 0; off < x.rows; off += max_strip) {
             const int m = std::min(max_strip, x.rows - off);
             seppia::kernels::dense::fp8_a16_bf16(
@@ -171,32 +173,37 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
     }
     if (!lin.has_bias() && lin.w.format == weights::DenseFormat::nvfp4 &&
         x.rows <= k_max_batch_draft_rows) {
-        const int strip_m = std::min(x.rows, seppia::kernels::dense::k_max_decode_m);
-        if (!c.is_measuring() && lin.facts != nullptr && lin.paths != nullptr &&
+        const int strip_m = std::min(x.rows, seppia::kernels::dense::k_mx_mma_max_m);
+        if (lin.facts != nullptr && lin.paths != nullptr &&
             seppia::kernels::dense::supports_block_gemm_120a(lin.w, x.rows, *lin.facts,
                                                              *lin.paths)) {
             auto scope = c.scope();
             const std::size_t bg_bytes =
                 seppia::kernels::dense::block_gemm_120a_scratch_bytes(lin.w, x.rows);
             auto bg_ws = bg_bytes > 0 ? c.alloc_ws(bg_bytes) : nn::Workspace{};
-            seppia::kernels::dense::block_gemm_120a(x.data, x.rows, lin.w, y.data, bg_ws.data,
-                                                    bg_ws.bytes, *lin.facts, *lin.paths, c.stream);
+            if (!c.is_measuring()) {
+                seppia::kernels::dense::block_gemm_120a(x.data, x.rows, lin.w, y.data, bg_ws.data,
+                                                        bg_ws.bytes, *lin.facts, *lin.paths,
+                                                        c.stream);
+            }
             return;
         }
-        if (!c.is_measuring() && lin.facts != nullptr && lin.paths != nullptr &&
+        if (lin.facts != nullptr && lin.paths != nullptr &&
             seppia::kernels::dense::supports_mx_mma(lin.w, strip_m, *lin.facts, *lin.paths)) {
             auto scope = c.scope();
             const std::size_t mx_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
                 lin.out_features(), lin.in_features(), strip_m, *lin.facts);
             auto mx_ws = mx_bytes > 0 ? c.alloc_ws(mx_bytes) : nn::Workspace{};
-            const seppia::kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
-            for (int off = 0; off < x.rows; off += strip_m) {
-                const int m = std::min(strip_m, x.rows - off);
-                seppia::kernels::dense::mx_mma_bf16(
-                    x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(x.cols), m,
-                    lin.w,
-                    y.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(y.cols),
-                    *lin.facts, *lin.paths, c.stream, mws);
+            if (!c.is_measuring()) {
+                const seppia::kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
+                for (int off = 0; off < x.rows; off += strip_m) {
+                    const int m = std::min(strip_m, x.rows - off);
+                    seppia::kernels::dense::mx_mma_bf16(
+                        x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(x.cols),
+                        m, lin.w,
+                        y.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(y.cols),
+                        *lin.facts, *lin.paths, c.stream, mws);
+                }
             }
             return;
         }

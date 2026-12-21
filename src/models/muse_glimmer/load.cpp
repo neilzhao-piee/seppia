@@ -8,6 +8,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "core/uploader.h"
+#include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
 #include "models/common/weight_layout.h"
@@ -308,6 +309,8 @@ class Loader {
         return dst;
     }
 
+    void set_preswizzle_nvfp4_scales(bool enabled) noexcept { preswizzle_nvfp4_scales_ = enabled; }
+
     weights::Dense load_dense_stacked(std::span<const std::string> names,
                                       std::span<const int> part_rows, int cols,
                                       std::string_view lora_key, weights::Nvfp4ActMode nvfp4_act,
@@ -337,7 +340,7 @@ class Loader {
                          "muse_glimmer::load: weight_scale_2 must be positive for " +
                              m0->weight_scale_2);
             float act_scale = 0.0f;
-            if (nvfp4_act == weights::Nvfp4ActMode::static_scale && !m0->input_scale.empty()) {
+            if (nvfp4_act == weights::Nvfp4ActMode::auto_pick && !m0->input_scale.empty()) {
                 act_scale = model::read_scalar_f32(bundle_, m0->input_scale);
                 SEPPIA_CHECK(act_scale > 0.0f,
                              "muse_glimmer::load: input_scale must be positive for " +
@@ -372,12 +375,21 @@ class Loader {
             out.cols = cols;
             out.format = weights::DenseFormat::nvfp4;
             out.global_scale = scale_2;
+            out.nvfp4_act_mode = (nvfp4_act == weights::Nvfp4ActMode::a16_only)
+                                     ? weights::Nvfp4ActMode::a16_only
+                                     : weights::Nvfp4ActMode::auto_pick;
             out.act_scale = act_scale;
-            out.nvfp4_act = (nvfp4_act == weights::Nvfp4ActMode::static_scale && act_scale > 0.0f)
-                                ? weights::Nvfp4ActMode::static_scale
-                                : (nvfp4_act == weights::Nvfp4ActMode::a16_only
-                                       ? weights::Nvfp4ActMode::a16_only
-                                       : weights::Nvfp4ActMode::auto_pick);
+            if (preswizzle_nvfp4_scales_ &&
+                out.nvfp4_act_mode == weights::Nvfp4ActMode::auto_pick && out.act_scale > 0.0f &&
+                (total_rows % 16) == 0 && (cols % 32) == 0) {
+                const std::size_t swz_bytes =
+                    kernels::dense::nvfp4_swizzled_scale_bytes(total_rows, cols);
+                void* swz_dst = heap_.alloc(swz_bytes, k_align);
+                kernels::dense::swizzle_nvfp4_scales_128x4(static_cast<const uint8_t*>(s_dst),
+                                                           total_rows, cols,
+                                                           static_cast<uint8_t*>(swz_dst), stream_);
+                out.swizzled_scales = swz_dst;
+            }
             record_format(weights::DenseFormat::nvfp4);
             return out;
         }
@@ -423,7 +435,7 @@ class Loader {
             out.cols = cols;
             out.format = weights::DenseFormat::nvfp4;
             out.global_scale = 1.0f / gs;
-            out.nvfp4_act = nvfp4_act;
+            out.nvfp4_act_mode = nvfp4_act;
             record_format(weights::DenseFormat::nvfp4);
             return out;
         }
@@ -621,7 +633,7 @@ class Loader {
                 out_w.embed.rows = rows;
                 out_w.embed.cols = cols;
                 out_w.embed.format = weights::DenseFormat::nvfp4;
-                out_w.embed.nvfp4_act = weights::Nvfp4ActMode::a16_only;
+                out_w.embed.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
                 out_w.embed_on_host = false;
                 out_w.embed_uva_mapped = true;
                 return;
@@ -911,6 +923,7 @@ class Loader {
     bool is_gguf_ = false;
     bool allow_s8tc_ = false;
     bool has_vision_ = false;
+    bool preswizzle_nvfp4_scales_ = false;
     std::unordered_map<std::string, std::string> key_map_;
     cuda::Uploader uploader_;
     cuda::DeviceBuffer raw_stage_;
@@ -974,6 +987,25 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
     const std::optional<weights::DenseFormat> float_target = base_float_fmt;
 
     ld.load_embedding(*w, non_embed_est);
+
+    if (cfg_.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm()) {
+        const std::size_t gu_swz = all_fuse_gate_up
+                                       ? kernels::dense::nvfp4_swizzled_scale_bytes(
+                                             2 * w->arch.inter_size, w->arch.hidden)
+                                       : (2u * kernels::dense::nvfp4_swizzled_scale_bytes(
+                                                   w->arch.inter_size, w->arch.hidden));
+        const std::size_t dn_swz =
+            kernels::dense::nvfp4_swizzled_scale_bytes(w->arch.hidden, w->arch.inter_size);
+        const std::size_t total_swz_bytes =
+            static_cast<std::size_t>(w->arch.num_layers) * (gu_swz + dn_swz);
+        constexpr std::size_t k_swz_vram_headroom_bytes = std::size_t{3} << 30;
+        std::size_t free_b = 0;
+        std::size_t total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+            free_b >= non_embed_est + total_swz_bytes + k_swz_vram_headroom_bytes) {
+            ld.set_preswizzle_nvfp4_scales(true);
+        }
+    }
 
     w->blocks.resize(static_cast<std::size_t>(w->arch.num_layers));
     int swa_idx = 0;
@@ -1054,7 +1086,7 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
             const std::array<int, 2> gu_rows{w->arch.inter_size, w->arch.inter_size};
             const weights::Dense w_gu = ld.load_dense_stacked(
                 gu_names, gu_rows, w->arch.hidden, lp + "gate_up",
-                weights::Nvfp4ActMode::static_scale, true, float_target);
+                weights::Nvfp4ActMode::auto_pick, true, float_target);
             blk.mlp.fc1 = nn::Linear{w_gu, nullptr, &cfg_.facts, &cfg_.profile.precision.paths};
         } else {
             if (!noted_mlp_split) {
@@ -1065,10 +1097,10 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
             const std::array<int, 1> inter_r{w->arch.inter_size};
             const weights::Dense w_g = ld.load_dense_stacked(
                 std::span<const std::string>(&gu_names[0], 1), inter_r, w->arch.hidden,
-                lp + "mlp_gate", weights::Nvfp4ActMode::static_scale, true, float_target);
+                lp + "mlp_gate", weights::Nvfp4ActMode::auto_pick, true, float_target);
             const weights::Dense w_u = ld.load_dense_stacked(
                 std::span<const std::string>(&gu_names[1], 1), inter_r, w->arch.hidden,
-                lp + "mlp_up", weights::Nvfp4ActMode::static_scale, true, float_target);
+                lp + "mlp_up", weights::Nvfp4ActMode::auto_pick, true, float_target);
             blk.mlp.fc1 = nn::Linear{w_g, nullptr, &cfg_.facts, &cfg_.profile.precision.paths};
             blk.mlp.up = nn::Linear{w_u, nullptr, &cfg_.facts, &cfg_.profile.precision.paths};
         }
@@ -1077,7 +1109,7 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
         const std::array<int, 1> down_rows{w->arch.hidden};
         const weights::Dense w_down = ld.load_dense_stacked(
             down_names, down_rows, w->arch.inter_size, lp + "mlp_down",
-            weights::Nvfp4ActMode::static_scale, true, float_target);
+            weights::Nvfp4ActMode::auto_pick, true, float_target);
         blk.mlp.fc2 = nn::Linear{w_down, nullptr, &cfg_.facts, &cfg_.profile.precision.paths};
         blk.mlp.act = nn::Activation::swiglu;
         blk.mlp.chunk_rows = 4096;

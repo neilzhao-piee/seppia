@@ -351,12 +351,7 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     eff.max_tokens = eff.max_tokens > 0 ? std::min(eff.max_tokens, cap) : cap;
     int out_height_px = height_px;
     int out_width_px = width_px;
-    if (eff.resize_policy == ResizePolicy::max_side_deferred_f32 ||
-        eff.resize_policy == ResizePolicy::smart_resize_deferred) {
-        if (eff.tokens(height_px, width_px) > eff.max_tokens) {
-            throw Error("image exceeds maximum token limit");
-        }
-    } else if (eff.tokens(height_px, width_px) > eff.max_tokens) {
+    if (eff.tokens(height_px, width_px) > eff.max_tokens) {
         std::tie(out_height_px, out_width_px) = fit(height_px, width_px, eff);
         if (eff.tokens(out_height_px, out_width_px) > eff.max_tokens) {
             throw Error("image exceeds maximum token limit");

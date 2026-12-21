@@ -133,9 +133,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
 
     const int8_t* const tree_depth_dev =
         (tree_spec_dev != nullptr && !is_batched) ? tree_spec_dev->depth : nullptr;
-    const uint8_t* const tree_mask_dev =
+    const uint64_t* const tree_mask_dev =
         (tree_spec_dev != nullptr && !is_batched) ? tree_spec_dev->attn_mask : nullptr;
-    const bool use_fused_sandwich = !is_prefill && rows <= k_max_decode_m &&
+    const bool use_fused_sandwich = !is_prefill && rows <= k_max_step_rows &&
                                     !edit_plan_.is_active() && hidden <= 8192 && ((hidden & 3) == 0);
     if (use_fused_sandwich && arch.num_layers > 0) {
         nn::Tensor<const __nv_bfloat16> h0_view{h.data, rows, hidden};
@@ -144,14 +144,29 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
             c, h0_view, xn0_view);
     }
 
+    auto make_step_linear = [&](const weights::Dense& w, int cur_rows) noexcept -> nn::Linear {
+        weights::Dense dw = w;
+        int chunk = 4096;
+        if (!is_prefill && cur_rows <= 64 && dw.format == weights::DenseFormat::nvfp4) {
+            dw.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            if (cur_rows > kernels::dense::k_mx_mma_max_m) {
+                chunk = 32;
+            }
+        }
+        return nn::Linear{dw, nullptr, &facts(), &paths(), chunk};
+    };
+
     for (int l = 0; l < arch.num_layers; ++l) {
         const BlockWeights& blk = weights_->blocks[static_cast<std::size_t>(l)];
         const bool is_last_layer = (l == arch.num_layers - 1);
-        const bool can_crop_last = is_last_layer && is_prefill && rows > 1 &&
-                                   key.head_kind == StepHeadKind::prefill_last &&
-                                   (taps_out == nullptr ||
-                                    static_cast<std::size_t>(l) >= tap_slot_.size() ||
-                                    tap_slot_[static_cast<std::size_t>(l)] < 0);
+        const bool layer_needs_tap =
+            (taps_out != nullptr && static_cast<std::size_t>(l) < tap_slot_.size() &&
+             tap_slot_[static_cast<std::size_t>(l)] >= 0);
+        const bool skip_last_tail =
+            is_last_layer && is_prefill && key.head_kind == StepHeadKind::none && !layer_needs_tap;
+        const bool can_crop_last =
+            is_last_layer && is_prefill && rows > 1 &&
+            key.head_kind == StepHeadKind::prefill_last && !layer_needs_tap;
 
         {
             auto lsc = c.scope();
@@ -173,7 +188,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
 
             if (blk.qkvg.data != nullptr) {
                 auto qkvg = c.alloc<__nv_bfloat16>(active_rows, qkvg_dim);
-                nn::Linear{blk.qkvg, nullptr, &facts(), &paths()}.forward(c, xn_view, qkvg);
+                make_step_linear(blk.qkvg, active_rows).forward(c, xn_view, qkvg);
                 q_src = qkvg.data;
                 k_src = qkvg.data + q_dim;
                 v_src = qkvg.data + q_dim + kv_dim;
@@ -187,36 +202,139 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                 auto k_raw = c.alloc<__nv_bfloat16>(active_rows, kv_dim);
                 auto v_raw = c.alloc<__nv_bfloat16>(active_rows, kv_dim);
                 auto g_raw = c.alloc<__nv_bfloat16>(active_rows, q_dim);
-                nn::Linear{blk.w_q, nullptr, &facts(), &paths()}.forward(c, xn_view, q_raw);
-                nn::Linear{blk.w_k, nullptr, &facts(), &paths()}.forward(c, xn_view, k_raw);
-                nn::Linear{blk.w_v, nullptr, &facts(), &paths()}.forward(c, xn_view, v_raw);
-                nn::Linear{blk.w_gate, nullptr, &facts(), &paths()}.forward(c, xn_view, g_raw);
+                make_step_linear(blk.w_q, active_rows).forward(c, xn_view, q_raw);
+                make_step_linear(blk.w_k, active_rows).forward(c, xn_view, k_raw);
+                make_step_linear(blk.w_v, active_rows).forward(c, xn_view, v_raw);
+                make_step_linear(blk.w_gate, active_rows).forward(c, xn_view, g_raw);
                 q_src = q_raw.data;
                 k_src = k_raw.data;
                 v_src = v_raw.data;
                 gate_ptr = g_raw.data;
             }
 
+            const bool direct_full_kv =
+                !blk.is_sliding && !kv::is_sealed(st.kv_fmt) && arch.head_dim <= 256 &&
+                (!is_batched || (block_table != nullptr && max_pages > 0));
             auto q_buf = c.alloc<__nv_bfloat16>(active_rows, q_dim);
-            auto k_buf = c.alloc<__nv_bfloat16>(active_rows, kv_dim);
-            auto v_buf = c.alloc<__nv_bfloat16>(active_rows, kv_dim);
+            auto k_buf = direct_full_kv ? nn::Tensor<__nv_bfloat16>{}
+                                        : c.alloc<__nv_bfloat16>(active_rows, kv_dim);
+            auto v_buf = direct_full_kv ? nn::Tensor<__nv_bfloat16>{}
+                                        : c.alloc<__nv_bfloat16>(active_rows, kv_dim);
             if (!c.is_measuring()) {
+                hybrid_ops::QsaDirectKvStore kv_store{};
+                if (direct_full_kv) {
+                    const auto fi = static_cast<std::size_t>(blk.full_idx);
+                    kv_store.k_cache = st.kv_k[fi];
+                    kv_store.v_cache = st.kv_v[fi];
+                    kv_store.aux_cache = st.kv_aux[fi];
+                    kv_store.kv_fmt = st.kv_fmt;
+                    kv_store.kv_pos0 = pos0;
+                    kv_store.kv_pos_dev = pos_dev;
+                    kv_store.block_tables = block_table;
+                    kv_store.max_pages_per_slot = max_pages;
+                    kv_store.k_page_stride_bytes = st.kv_k_page_stride;
+                    kv_store.v_page_stride_bytes = st.kv_v_page_stride;
+                    kv_store.aux_page_stride_bytes = st.kv_aux_page_stride;
+                }
                 if (is_batched) {
                     hybrid_ops::qsa_qkv_prep_slots_bf16(
                         q_src, q_stride, k_src, k_stride, v_src, v_stride, nullptr, nullptr,
                         q_buf.data, k_buf.data, v_buf.data, slots_dev, bucket_slots, active_rows,
                         arch.q_heads, arch.kv_heads, arch.head_dim, arch.head_dim,
-                        arch.rms_norm_eps, blk.rope_theta, blk.is_sliding, c.stream, nullptr,
-                        tree_spec_dev, nullptr, arch.qk_scale_factor, arch.rope_kind,
-                        arch.head_dim);
+                        arch.rms_norm_eps, blk.rope_theta, blk.is_sliding, c.stream,
+                        direct_full_kv ? &kv_store : nullptr, tree_spec_dev, nullptr,
+                        arch.qk_scale_factor, arch.rope_kind, arch.head_dim);
                 } else {
                     hybrid_ops::qsa_qkv_prep_bf16(
                         q_src, q_stride, k_src, k_stride, v_src, v_stride, nullptr, nullptr,
                         q_buf.data, k_buf.data, v_buf.data, active_rows, arch.q_heads,
                         arch.kv_heads, arch.head_dim, arch.head_dim, arch.rms_norm_eps,
                         blk.rope_theta, pos0, pos_dev, blk.is_sliding, c.stream, tree_depth_dev,
-                        nullptr, arch.qk_scale_factor, arch.rope_kind, arch.head_dim);
+                        direct_full_kv ? &kv_store : nullptr, arch.qk_scale_factor, arch.rope_kind,
+                        arch.head_dim);
                 }
+            }
+
+            if (skip_last_tail) {
+                if (!c.is_measuring()) {
+                    if (blk.is_sliding) {
+                        const auto si = static_cast<std::size_t>(blk.swa_idx);
+                        auto* const k_ring_slot =
+                            static_cast<std::byte*>(st.swa_k_ring[si]) +
+                            static_cast<int64_t>(slot_id) * st.swa_ring_slot_stride_bytes;
+                        auto* const v_ring_slot =
+                            static_cast<std::byte*>(st.swa_v_ring[si]) +
+                            static_cast<int64_t>(slot_id) * st.swa_ring_slot_stride_bytes;
+                        kernels_mg::swa_ring_commit_range(
+                            k_buf.data, v_buf.data, k_ring_slot, v_ring_slot, pos0, pos_dev,
+                            active_rows, nullptr, arch.sliding_window_tokens, arch.kv_heads,
+                            arch.head_dim, c.stream);
+                    } else if (!direct_full_kv) {
+                        const auto fi = static_cast<std::size_t>(blk.full_idx);
+                        void* const k_sink_slot =
+                            st.kv_k_sink[fi] != nullptr
+                                ? static_cast<std::byte*>(st.kv_k_sink[fi]) +
+                                      static_cast<int64_t>(slot_id) * st.sink_slot_stride
+                                : nullptr;
+                        void* const v_sink_slot =
+                            st.kv_v_sink[fi] != nullptr
+                                ? static_cast<std::byte*>(st.kv_v_sink[fi]) +
+                                      static_cast<int64_t>(slot_id) * st.sink_slot_stride
+                                : nullptr;
+                        void* const k_win_slot =
+                            st.kv_k_win[fi] != nullptr
+                                ? static_cast<std::byte*>(st.kv_k_win[fi]) +
+                                      static_cast<int64_t>(slot_id) * st.win_slot_stride
+                                : nullptr;
+                        void* const v_win_slot =
+                            st.kv_v_win[fi] != nullptr
+                                ? static_cast<std::byte*>(st.kv_v_win[fi]) +
+                                      static_cast<int64_t>(slot_id) * st.win_slot_stride
+                                : nullptr;
+                        if (block_table != nullptr) {
+                            kernels::attn::GqaPackKvPaged pk{};
+                            pk.format = st.kv_fmt;
+                            pk.k = k_buf.data;
+                            pk.v = v_buf.data;
+                            pk.tokens = active_rows;
+                            pk.pos0 = pos0;
+                            pk.block_table = block_table;
+                            pk.max_pages = max_pages;
+                            pk.k_cache = st.kv_k[fi];
+                            pk.v_cache = st.kv_v[fi];
+                            pk.aux_cache = st.kv_aux[fi];
+                            pk.k_page_stride_bytes = st.kv_k_page_stride;
+                            pk.v_page_stride_bytes = st.kv_v_page_stride;
+                            pk.aux_page_stride_bytes = st.kv_aux_page_stride;
+                            pk.k_sink = k_sink_slot;
+                            pk.v_sink = v_sink_slot;
+                            pk.k_win = k_win_slot;
+                            pk.v_win = v_win_slot;
+                            pk.shape = gqa_shape;
+                            kernels::attn::gqa_pack_kv_paged(pk, c.stream);
+                        } else {
+                            kernels::attn::GqaPackKv pk{};
+                            pk.format = st.kv_fmt;
+                            pk.k = k_buf.data;
+                            pk.v = v_buf.data;
+                            pk.tokens = active_rows;
+                            pk.pos0 = pos0;
+                            pk.pos_dev = pos_dev;
+                            pk.k_cache = st.kv_k[fi];
+                            pk.v_cache = st.kv_v[fi];
+                            pk.aux_cache = st.kv_aux[fi];
+                            pk.k_sink = k_sink_slot;
+                            pk.v_sink = v_sink_slot;
+                            pk.k_win = k_win_slot;
+                            pk.v_win = v_win_slot;
+                            pk.block_table = block_table;
+                            pk.max_pages = max_pages;
+                            pk.shape = gqa_shape;
+                            kernels::attn::gqa_pack_kv(pk, c.stream);
+                        }
+                    }
+                }
+                return;
             }
 
             auto attn_out = c.alloc<__nv_bfloat16>(active_rows, q_dim);
@@ -403,29 +521,31 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                         kernels::attn::gqa_decode_paged_scratch_bytes(active_rows, gqa_shape);
                     auto ws = c.alloc_ws(ws_b);
                     if (!c.is_measuring()) {
-                        kernels::attn::GqaPackKvSlots pk{};
-                        pk.format = st.kv_fmt;
-                        pk.k = k_buf.data;
-                        pk.v = v_buf.data;
-                        pk.slots_dev = slots_dev;
-                        pk.bucket_slots = bucket_slots;
-                        pk.max_rows = active_rows;
-                        pk.block_tables = block_table;
-                        pk.max_pages_per_slot = max_pages;
-                        pk.k_cache = st.kv_k[fi];
-                        pk.v_cache = st.kv_v[fi];
-                        pk.aux_cache = st.kv_aux[fi];
-                        pk.k_page_stride_bytes = st.kv_k_page_stride;
-                        pk.v_page_stride_bytes = st.kv_v_page_stride;
-                        pk.aux_page_stride_bytes = st.kv_aux_page_stride;
-                        pk.k_sink_base = st.kv_k_sink[fi];
-                        pk.v_sink_base = st.kv_v_sink[fi];
-                        pk.sink_slot_stride_bytes = st.sink_slot_stride;
-                        pk.k_win_base = st.kv_k_win[fi];
-                        pk.v_win_base = st.kv_v_win[fi];
-                        pk.win_slot_stride_bytes = st.win_slot_stride;
-                        pk.shape = gqa_shape;
-                        kernels::attn::gqa_pack_kv_slots(pk, c.stream);
+                        if (!direct_full_kv) {
+                            kernels::attn::GqaPackKvSlots pk{};
+                            pk.format = st.kv_fmt;
+                            pk.k = k_buf.data;
+                            pk.v = v_buf.data;
+                            pk.slots_dev = slots_dev;
+                            pk.bucket_slots = bucket_slots;
+                            pk.max_rows = active_rows;
+                            pk.block_tables = block_table;
+                            pk.max_pages_per_slot = max_pages;
+                            pk.k_cache = st.kv_k[fi];
+                            pk.v_cache = st.kv_v[fi];
+                            pk.aux_cache = st.kv_aux[fi];
+                            pk.k_page_stride_bytes = st.kv_k_page_stride;
+                            pk.v_page_stride_bytes = st.kv_v_page_stride;
+                            pk.aux_page_stride_bytes = st.kv_aux_page_stride;
+                            pk.k_sink_base = st.kv_k_sink[fi];
+                            pk.v_sink_base = st.kv_v_sink[fi];
+                            pk.sink_slot_stride_bytes = st.sink_slot_stride;
+                            pk.k_win_base = st.kv_k_win[fi];
+                            pk.v_win_base = st.kv_v_win[fi];
+                            pk.win_slot_stride_bytes = st.win_slot_stride;
+                            pk.shape = gqa_shape;
+                            kernels::attn::gqa_pack_kv_slots(pk, c.stream);
+                        }
 
                         kernels::attn::GqaDecodePaged dp{};
                         dp.q = q_buf.data;
@@ -473,46 +593,48 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                             : kernels::attn::gqa_decode_scratch_bytes(active_rows, gqa_shape);
                     auto ws = ws_b > 0 ? c.alloc_ws(ws_b) : nn::Workspace{};
                     if (!c.is_measuring()) {
-                        if (block_table != nullptr && is_prefill) {
-                            kernels::attn::GqaPackKvPaged pk{};
-                            pk.format = st.kv_fmt;
-                            pk.k = k_buf.data;
-                            pk.v = v_buf.data;
-                            pk.tokens = active_rows;
-                            pk.pos0 = pos0;
-                            pk.block_table = block_table;
-                            pk.max_pages = max_pages;
-                            pk.k_cache = st.kv_k[fi];
-                            pk.v_cache = st.kv_v[fi];
-                            pk.aux_cache = st.kv_aux[fi];
-                            pk.k_page_stride_bytes = st.kv_k_page_stride;
-                            pk.v_page_stride_bytes = st.kv_v_page_stride;
-                            pk.aux_page_stride_bytes = st.kv_aux_page_stride;
-                            pk.k_sink = k_sink_slot;
-                            pk.v_sink = v_sink_slot;
-                            pk.k_win = k_win_slot;
-                            pk.v_win = v_win_slot;
-                            pk.shape = gqa_shape;
-                            kernels::attn::gqa_pack_kv_paged(pk, c.stream);
-                        } else {
-                            kernels::attn::GqaPackKv pk{};
-                            pk.format = st.kv_fmt;
-                            pk.k = k_buf.data;
-                            pk.v = v_buf.data;
-                            pk.tokens = active_rows;
-                            pk.pos0 = pos0;
-                            pk.pos_dev = pos_dev;
-                            pk.k_cache = st.kv_k[fi];
-                            pk.v_cache = st.kv_v[fi];
-                            pk.aux_cache = st.kv_aux[fi];
-                            pk.k_sink = k_sink_slot;
-                            pk.v_sink = v_sink_slot;
-                            pk.k_win = k_win_slot;
-                            pk.v_win = v_win_slot;
-                            pk.block_table = block_table;
-                            pk.max_pages = max_pages;
-                            pk.shape = gqa_shape;
-                            kernels::attn::gqa_pack_kv(pk, c.stream);
+                        if (!direct_full_kv) {
+                            if (block_table != nullptr && is_prefill) {
+                                kernels::attn::GqaPackKvPaged pk{};
+                                pk.format = st.kv_fmt;
+                                pk.k = k_buf.data;
+                                pk.v = v_buf.data;
+                                pk.tokens = active_rows;
+                                pk.pos0 = pos0;
+                                pk.block_table = block_table;
+                                pk.max_pages = max_pages;
+                                pk.k_cache = st.kv_k[fi];
+                                pk.v_cache = st.kv_v[fi];
+                                pk.aux_cache = st.kv_aux[fi];
+                                pk.k_page_stride_bytes = st.kv_k_page_stride;
+                                pk.v_page_stride_bytes = st.kv_v_page_stride;
+                                pk.aux_page_stride_bytes = st.kv_aux_page_stride;
+                                pk.k_sink = k_sink_slot;
+                                pk.v_sink = v_sink_slot;
+                                pk.k_win = k_win_slot;
+                                pk.v_win = v_win_slot;
+                                pk.shape = gqa_shape;
+                                kernels::attn::gqa_pack_kv_paged(pk, c.stream);
+                            } else {
+                                kernels::attn::GqaPackKv pk{};
+                                pk.format = st.kv_fmt;
+                                pk.k = k_buf.data;
+                                pk.v = v_buf.data;
+                                pk.tokens = active_rows;
+                                pk.pos0 = pos0;
+                                pk.pos_dev = pos_dev;
+                                pk.k_cache = st.kv_k[fi];
+                                pk.v_cache = st.kv_v[fi];
+                                pk.aux_cache = st.kv_aux[fi];
+                                pk.k_sink = k_sink_slot;
+                                pk.v_sink = v_sink_slot;
+                                pk.k_win = k_win_slot;
+                                pk.v_win = v_win_slot;
+                                pk.block_table = block_table;
+                                pk.max_pages = max_pages;
+                                pk.shape = gqa_shape;
+                                kernels::attn::gqa_pack_kv(pk, c.stream);
+                            }
                         }
 
                         if (use_prefill_kernel) {
@@ -593,16 +715,31 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                 active_rows = 1;
                 cropped_last = true;
                 nn::Tensor<__nv_bfloat16> sub_v{sub_out.data, 1, hidden};
-                nn::Linear{blk.o_proj, nullptr, &facts(), &paths()}.forward(c, attn_last, sub_v);
+                make_step_linear(blk.o_proj, 1).forward(c, attn_last, sub_v);
             } else {
                 nn::Tensor<__nv_bfloat16> sub_v{sub_out.data, active_rows, hidden};
-                nn::Linear{blk.o_proj, nullptr, &facts(), &paths()}.forward(c, attn_out, sub_v);
+                make_step_linear(blk.o_proj, active_rows).forward(c, attn_out, sub_v);
             }
         }
 
         nn::Tensor<__nv_bfloat16> h_act{h.data, active_rows, hidden};
         nn::Tensor<__nv_bfloat16> xn_act{x_norm.data, active_rows, hidden};
         nn::Tensor<__nv_bfloat16> sub_act{sub_out.data, active_rows, hidden};
+        nn::Mlp mlp_run = blk.mlp;
+        if (!is_prefill && active_rows <= 64) {
+            if (mlp_run.fc1.w.format == weights::DenseFormat::nvfp4) {
+                mlp_run.fc1.w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            }
+            if (mlp_run.up.w.format == weights::DenseFormat::nvfp4) {
+                mlp_run.up.w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            }
+            if (mlp_run.fc2.w.format == weights::DenseFormat::nvfp4) {
+                mlp_run.fc2.w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            }
+            if (active_rows > kernels::dense::k_mx_mma_max_m) {
+                mlp_run.chunk_rows = 32;
+            }
+        }
 
         if (use_fused_sandwich) {
             if (!c.is_measuring()) {
@@ -610,7 +747,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                     sub_act.data, h_act.data, xn_act.data, blk.post_attn_norm, arch.post_norm_eps,
                     blk.ffn_norm, arch.rms_norm_eps, active_rows, hidden, c.stream);
             }
-            blk.mlp.forward(c, xn_act, sub_act);
+            mlp_run.forward(c, xn_act, sub_act);
             if (!c.is_measuring()) {
                 const float* const next_w =
                     is_last_layer ? weights_->output_norm
@@ -635,7 +772,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
 
             nn::RmsNorm<__nv_bfloat16, float>{blk.ffn_norm, arch.rms_norm_eps}.forward(
                 c, h_act, xn_act);
-            blk.mlp.forward(c, xn_act, sub_act);
+            mlp_run.forward(c, xn_act, sub_act);
             nn::RmsNorm<__nv_bfloat16, float>{blk.post_ffn_norm, arch.post_norm_eps}.forward(
                 c, sub_act, sub_act);
             if (!c.is_measuring()) {
@@ -752,7 +889,7 @@ void Runtime::measure_and_alloc_decode_scratch() {
     const int max_r = std::clamp(
         std::max({k_max_decode_m, state_->max_slots, state_->batch_logits_rows}), k_max_decode_m,
         k_max_step_rows);
-    const std::array<int, 5> probe_rows{1, 8, k_max_decode_m, max_r, k_max_step_rows};
+    const std::array<int, 8> probe_rows{1, 8, 12, k_max_decode_m, 32, 64, max_r, k_max_step_rows};
     const int64_t dummy_pos = 0;
     for (int r : probe_rows) {
         for (bool paged : {false, true}) {
@@ -833,6 +970,7 @@ void Runtime::ensure_prefill_scratch(int chunk_tokens) {
 
 void Runtime::run_or_replay_step(const StepGraphKey& key,
                                  const std::function<void(nn::Ctx&)>& emit) {
+    record_perf_gates();
     Stream s = stream_.get();
     const bool is_spec_metric = (key.step_kind == StepKind::wide_verify);
     auto& metric = is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
@@ -881,6 +1019,7 @@ void Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
 const float* Runtime::run_step(int m) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "muse_glimmer::run_step: invalid width");
     Stream s = stream_.get();
+    record_perf_gates();
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(state_->cur_pos + m, s);
 
@@ -929,6 +1068,7 @@ const float* Runtime::run_step_eager(int m) {
 
 void Runtime::run_greedy_step1() {
     Stream s = stream_.get();
+    record_perf_gates();
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(state_->cur_pos + 1, s);
 
@@ -992,6 +1132,7 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
                  "muse_glimmer::prefill: prompt exceeds max_ctx_tokens");
 
     Stream s = stream_.get();
+    record_perf_gates();
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(req.start_pos + n_tok, s);
 
@@ -1239,6 +1380,56 @@ void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                 if (r >= sb * 4 && r <= sb * 8 && r <= state_->batch_logits_rows) {
                     if (!warm(r, sb, def_head, true, true)) return;
                 }
+            }
+        }
+    }
+
+    auto warm_solo = [&](int rows, StepHeadKind hk, StepKind sk, bool defer, bool tree,
+                         bool taps_flag) -> bool {
+        if (rows <= 0 || rows > k_max_step_rows) return true;
+        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
+        StepGraphKey key{};
+        key.bucket_rows = static_cast<uint8_t>(rows);
+        key.bucket_slots = 1;
+        key.head_kind = hk;
+        key.step_kind = sk;
+        key.flags = static_cast<uint16_t>(k_step_paged_kv) | edit_flag |
+                    (defer ? static_cast<uint16_t>(k_step_defer_swa | k_step_swa_staged)
+                           : uint16_t{0}) |
+                    (taps_flag ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0}) |
+                    (tree ? static_cast<uint16_t>(k_step_tree_verify) : uint16_t{0});
+        key.kv_generation = state_->kv_generation;
+        key.edit_plan_hash = edit_plan_.hash;
+        if (step_graphs_.contains(key)) return true;
+        if (!has_headroom()) return false;
+        (void)model::capture_only(step_graphs_, key, s, [&] {
+            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
+                                      state_->decode_scratch.capacity_bytes(), s);
+            forward_step(c, key, rows, 0, state_->step_in_dev->pos, state_->step_in_dev->tokens,
+                         weights_->embed_on_host ? state_->dev_embed_stage : nullptr, nullptr, 1,
+                         false, defer, state_->dev_block_tables, state_->max_pages_per_slot,
+                         state_->dev_logits, state_->dev_y_final, 0,
+                         taps_flag ? state_->dev_taps : nullptr,
+                         tree ? state_->dev_tree_spec : nullptr);
+        });
+        return true;
+    };
+
+    if (!warm_solo(1, def_head, StepKind::linear_decode, false, false, false)) return;
+    if (rec_taps && !warm_solo(1, def_head, StepKind::linear_decode, false, false, true)) return;
+    if (has_pruned && rec_taps && state_->dev_tree_spec != nullptr) {
+        for (int tr : {16, 12, 8}) {
+            if (!warm_solo(tr, StepHeadKind::pruned_argmax, StepKind::wide_verify, true, true,
+                           true)) {
+                return;
+            }
+        }
+    }
+    if (has_pruned) {
+        for (int wr : {16, 32, 64, 128}) {
+            if (!warm_solo(wr, StepHeadKind::pruned_argmax, StepKind::wide_verify, true, false,
+                           rec_taps)) {
+                return;
             }
         }
     }
