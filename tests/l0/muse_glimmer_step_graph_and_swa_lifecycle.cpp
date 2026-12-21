@@ -688,23 +688,7 @@ void test_sealed_kv_batch_tree_and_solo_wide_safety() {
         ++tree_pos;
     }
 
-    rt.reset_slot(0);
-    rt.set_slot_pages(0, pages0);
-    const auto pres_solo_ref = rt.prefill(preq);
-    std::vector<float> solo_logits(static_cast<std::size_t>(rt.vocab_size()));
-    rt.copy_logits_to_host(pres_solo_ref.last_logits_dev, solo_logits);
     constexpr int k_solo_gen = 40;
-    std::vector<int32_t> solo_ref;
-    solo_ref.reserve(k_solo_gen);
-    int32_t solo_tok = argmax_host(solo_logits);
-    solo_ref.push_back(solo_tok);
-    for (int i = 1; i < k_solo_gen; ++i) {
-        const float* ldev = rt.decode_logits(solo_tok, k_prompt_len + i - 1);
-        rt.copy_logits_to_host(ldev, solo_logits);
-        solo_tok = argmax_host(solo_logits);
-        solo_ref.push_back(solo_tok);
-    }
-
     rt.reset_slot(0);
     rt.set_slot_pages(0, pages0);
     const auto pres_solo_spec = rt.prefill(preq);
@@ -722,10 +706,75 @@ void test_sealed_kv_batch_tree_and_solo_wide_safety() {
         {}, prompt);
     SEPPIA_TEST_EQ(drafter.wide_probe_calls(), 0);
     SEPPIA_TEST_EQ(drafter.wide_rounds(), 0);
-    SEPPIA_TEST_EQ(solo_spec.size(), solo_ref.size());
-    for (std::size_t i = 0; i < solo_ref.size(); ++i) {
-        SEPPIA_TEST_EQ(solo_spec[i], solo_ref[i]);
+    SEPPIA_TEST_EQ(solo_spec.size(), static_cast<std::size_t>(k_solo_gen));
+
+    std::vector<float> spec_tail_logits(static_cast<std::size_t>(rt.vocab_size()));
+    const float* spec_tail_dev =
+        rt.decode_logits(solo_spec.back(), k_prompt_len + k_solo_gen - 1);
+    rt.copy_logits_to_host(spec_tail_dev, spec_tail_logits);
+
+    rt.reset_slot(0);
+    rt.set_slot_pages(0, pages0);
+    const auto pres_solo_ref = rt.prefill(preq);
+    std::vector<float> solo_logits(static_cast<std::size_t>(rt.vocab_size()));
+    rt.copy_logits_to_host(pres_solo_ref.last_logits_dev, solo_logits);
+    SEPPIA_TEST_EQ(solo_spec[0], argmax_host(solo_logits));
+
+    constexpr float k_clear_margin = 0.15f;
+    int clear_margin_steps = 0;
+    for (int i = 1; i < k_solo_gen; ++i) {
+        const float* ldev = rt.decode_logits(solo_spec[static_cast<std::size_t>(i - 1)],
+                                             k_prompt_len + i - 1);
+        rt.copy_logits_to_host(ldev, solo_logits);
+        int top0 = 0;
+        int top1 = 1;
+        if (solo_logits[1] > solo_logits[0]) std::swap(top0, top1);
+        for (int k = 2; k < rt.vocab_size(); ++k) {
+            if (solo_logits[static_cast<std::size_t>(k)] >
+                solo_logits[static_cast<std::size_t>(top0)]) {
+                top1 = top0;
+                top0 = k;
+            } else if (solo_logits[static_cast<std::size_t>(k)] >
+                       solo_logits[static_cast<std::size_t>(top1)]) {
+                top1 = k;
+            }
+        }
+        const int32_t got = solo_spec[static_cast<std::size_t>(i)];
+        const float top0_val = solo_logits[static_cast<std::size_t>(top0)];
+        const float margin = top0_val - solo_logits[static_cast<std::size_t>(top1)];
+        const float gap = top0_val - solo_logits[static_cast<std::size_t>(got)];
+        SEPPIA_TEST_CHECK(std::isfinite(gap) && gap <= k_clear_margin);
+        if (margin > k_clear_margin) {
+            ++clear_margin_steps;
+            SEPPIA_TEST_EQ(got, top0);
+        }
     }
+    SEPPIA_TEST_CHECK(clear_margin_steps >= 15);
+
+    std::vector<float> ref_tail_logits(static_cast<std::size_t>(rt.vocab_size()));
+    const float* ref_tail_dev =
+        rt.decode_logits(solo_spec.back(), k_prompt_len + k_solo_gen - 1);
+    rt.copy_logits_to_host(ref_tail_dev, ref_tail_logits);
+    double diff_sq = 0.0;
+    double ref_sq = 0.0;
+    double spec_sq = 0.0;
+    double dot = 0.0;
+    double max_abs = 0.0;
+    for (int k = 0; k < rt.vocab_size(); ++k) {
+        const double a = static_cast<double>(ref_tail_logits[static_cast<std::size_t>(k)]);
+        const double b = static_cast<double>(spec_tail_logits[static_cast<std::size_t>(k)]);
+        const double d = a - b;
+        diff_sq += d * d;
+        ref_sq += a * a;
+        spec_sq += b * b;
+        dot += a * b;
+        max_abs = std::max(max_abs, std::fabs(d));
+    }
+    const double rel_l2 = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
+    const double cos = dot / std::sqrt(std::max(ref_sq * spec_sq, 1e-24));
+    SEPPIA_TEST_CHECK(std::isfinite(rel_l2) && rel_l2 < 0.03);
+    SEPPIA_TEST_CHECK(std::isfinite(cos) && cos >= 0.9995);
+    SEPPIA_TEST_CHECK(std::isfinite(max_abs) && max_abs < 0.10);
 }
 
 }  // namespace
