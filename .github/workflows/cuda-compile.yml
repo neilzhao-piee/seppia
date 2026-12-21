@@ -9,6 +9,7 @@ on:
       - "src/**/*.h"
       - "src/**/*.hpp"
       - "include/**"
+      - "tests/**"
       - "CMakeLists.txt"
       - "cmake/**"
       - "scripts/check_spills.py"
@@ -22,6 +23,7 @@ on:
       - "src/**/*.h"
       - "src/**/*.hpp"
       - "include/**"
+      - "tests/**"
       - "CMakeLists.txt"
       - "cmake/**"
       - "scripts/check_spills.py"
@@ -124,6 +126,110 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
+            -DSEPPIA_BUILD_TESTS=ON \
+            -DSEPPIA_BUILD_CLI=ON
+
+      - name: Build seppia + all L0/L1/CUDA-CPU tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --parallel
+          ccache -s
+
+      - name: Static SASS register spill check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_spills.py build ${{ matrix.spill_flag }} --json build/spills.json
+
+  linux-cu128:
+    name: Linux CUDA 12.8 (${{ matrix.label }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "sm_86 + strict spills"
+            cache_tag: "sm86"
+            archs: "86"
+            spill_flag: "--strict-hot"
+          - label: "sm_89 + strict spills"
+            cache_tag: "sm89"
+            archs: "89"
+            spill_flag: "--strict-hot"
+          - label: "sm_120a + strict spills"
+            cache_tag: "sm120a"
+            archs: "120"
+            spill_flag: "--strict-hot"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain (g++-13, Ninja, ccache 4.10.2, CUDA 12.8)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=10 update
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build curl ca-certificates gnupg xz-utils
+          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+              g++-13 gcc-13 \
+              cuda-nvcc-12-8 \
+              cuda-cuobjdump-12-8 \
+              cuda-nvdisasm-12-8 \
+              cuda-cudart-dev-12-8 \
+              libcublas-dev-12-8 && break
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
+            sleep 15
+          done
+          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
+          tar -xf /tmp/ccache.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
+          ccache --version
+          /usr/local/cuda-12.8/bin/nvcc --version
+          /usr/local/cuda-12.8/bin/cuobjdump --version
+          /usr/local/cuda-12.8/bin/nvdisasm --version
+          echo "/usr/local/cuda-12.8/bin" >> "$GITHUB_PATH"
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-12.8/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESSION=true" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: cuda-compile-linux-cu128-${{ matrix.cache_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            cuda-compile-linux-cu128-${{ matrix.cache_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
+            cuda-compile-linux-cu128-${{ matrix.cache_tag }}-
+
+      - name: Configure CMake (${{ matrix.archs }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          ccache -z
+          ccache --max-size=4G
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DSEPPIA_BUILD_TESTS=OFF \
             -DSEPPIA_BUILD_CLI=ON
 
@@ -141,9 +247,38 @@ jobs:
           python3 scripts/check_spills.py build ${{ matrix.spill_flag }} --json build/spills.json
 
   windows-cu128:
-    name: Windows MSVC 2022 + CUDA 12.8 (sm_89)
+    name: Windows MSVC 2022 + CUDA 12.8 (${{ matrix.label }})
     runs-on: windows-2022
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: "sm_89 CLI + CPU/L1 tests"
+            archs: "89"
+            build_tests: "ON"
+            build_cli: "ON"
+            targets: "seppia seppia_cpu_tests seppia_l1_tests"
+          - label: "sm_89 L0 GPU tests"
+            archs: "89"
+            build_tests: "ON"
+            build_cli: "OFF"
+            targets: "seppia_l0_tests"
+          - label: "sm_120 kernels dense+moe+lora"
+            archs: "120"
+            build_tests: "OFF"
+            build_cli: "OFF"
+            targets: "seppia_kernels_dense seppia_kernels_moe seppia_kernels_blas seppia_lora"
+          - label: "sm_120 kernels attn+gdn+head+norm+rope"
+            archs: "120"
+            build_tests: "OFF"
+            build_cli: "OFF"
+            targets: "seppia_kernels_attn seppia_kernels_gdn seppia_kernels_head seppia_kernels_norm seppia_kernels_rope seppia_kernels_control"
+          - label: "sm_120 models+nn+engine"
+            archs: "120"
+            build_tests: "OFF"
+            build_cli: "OFF"
+            targets: "seppia_nn seppia_edit seppia_gpu_cuda seppia_tier_cuda seppia_models_common seppia_model_inkling2 seppia_model_qwen35 seppia_model_qwen4 seppia_model_deepseek seppia_model_nemochonk seppia_engine_cuda"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -169,7 +304,7 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure CMake (MSVC + sm_89)
+      - name: Configure CMake (MSVC + ${{ matrix.label }})
         shell: bash
         run: |
           set -euo pipefail
@@ -177,13 +312,13 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
-            -DCMAKE_CUDA_ARCHITECTURES="89" \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
-            -DSEPPIA_BUILD_TESTS=OFF \
-            -DSEPPIA_BUILD_CLI=ON
+            -DSEPPIA_BUILD_TESTS="${{ matrix.build_tests }}" \
+            -DSEPPIA_BUILD_CLI="${{ matrix.build_cli }}"
 
-      - name: Build seppia
+      - name: Build ${{ matrix.label }}
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build build --target seppia --parallel
+          cmake --build build --target ${{ matrix.targets }} --parallel
