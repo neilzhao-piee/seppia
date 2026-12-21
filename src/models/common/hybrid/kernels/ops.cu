@@ -735,7 +735,8 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
                          int total_slots, int head_dim, int rotary_dim, float eps,
                          float neg_2_log_theta_over_d, int64_t pos0,
                          const int64_t* __restrict__ pos_dev, bool apply_rope,
-                         const int8_t* __restrict__ tree_depth_dev, QsaDirectKvStore kv_store) {
+                         const int8_t* __restrict__ tree_depth_dev, QsaDirectKvStore kv_store,
+                         float q_scale, bool interleaved_rope, int q_head_stride) {
     __shared__ float smem[k_threads >> 5];
     __shared__ float s_rot[k_threads];
 
@@ -795,11 +796,13 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
     int8_t* dst_i8 = nullptr;
     uint16_t* dst_i8_scales = nullptr;
     const float* norm_w = nullptr;
+    float post_scale = 1.0f;
     if (slot < q_heads) {
         src = qg + static_cast<std::size_t>(token) * qg_row_stride +
-              static_cast<std::size_t>(slot) * (2 * head_dim);
+              static_cast<std::size_t>(slot) * static_cast<std::size_t>(q_head_stride);
         dst = q_out + (static_cast<std::size_t>(token) * q_heads + slot) * head_dim;
         norm_w = q_norm_w;
+        post_scale = q_scale;
     } else {
         const int kh = slot - q_heads;
         src = k_src + static_cast<std::size_t>(token) * k_row_stride +
@@ -830,7 +833,8 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
     const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + delta) : (pos0 + delta);
     rmsnorm_neox_rope_head<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
                                       neg_2_log_theta_over_d, pos, apply_rope, smem, s_rot,
-                                      dst_fp8, dst_fp8_scale, dst_i8, dst_i8_scales);
+                                      dst_fp8, dst_fp8_scale, dst_i8, dst_i8_scales, post_scale,
+                                      interleaved_rope);
     seppia::kernels::pdl_trigger();
 }
 
@@ -843,7 +847,8 @@ qsa_qkv_prep_bf16_hd128_warp_kernel(
     __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* k_out, __nv_bfloat16* __restrict__ v_out,
     int q_heads, int kv_heads, int total_slots, int total_head_slots, float eps,
     float neg_2_log_theta_over_d, int64_t pos0, const int64_t* __restrict__ pos_dev,
-    const int8_t* __restrict__ tree_depth_dev, QsaDirectKvStore kv_store) {
+    const int8_t* __restrict__ tree_depth_dev, QsaDirectKvStore kv_store, float q_scale,
+    bool interleaved_rope, int q_head_stride) {
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int head_slot = static_cast<int>(blockIdx.x) * 4 + (tid >> 5);
@@ -891,7 +896,7 @@ qsa_qkv_prep_bf16_hd128_warp_kernel(
         const int kv_h = is_v ? (slot - q_heads - kv_heads) : (slot - q_heads);
         const __nv_bfloat16* src =
             is_q ? (qg + static_cast<std::size_t>(token) * qg_row_stride +
-                    static_cast<std::size_t>(slot) * 256u)
+                    static_cast<std::size_t>(slot) * static_cast<std::size_t>(q_head_stride))
                  : ((is_v ? v_src : k_src) +
                     static_cast<std::size_t>(token) * (is_v ? v_row_stride : k_row_stride) +
                     static_cast<std::size_t>(kv_h) * 128u);
@@ -933,7 +938,7 @@ qsa_qkv_prep_bf16_hd128_warp_kernel(
             const float fb1 = __high2float(vhi);
             const float ss = seppia::kernels::warp_reduce_sum(
                 fmaf(fa0, fa0, fmaf(fa1, fa1, fmaf(fb0, fb0, fb1 * fb1))));
-            const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+            const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps) * (is_q ? q_scale : 1.0f);
             const float* norm_w = is_q ? q_norm_w : k_norm_w;
             const float2 wlo = (norm_w != nullptr)
                                    ? *reinterpret_cast<const float2*>(norm_w + 2 * lane)
@@ -952,13 +957,20 @@ qsa_qkv_prep_bf16_hd128_warp_kernel(
                                           ? static_cast<int64_t>(tree_depth_dev[token])
                                           : static_cast<int64_t>(token);
                 const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + delta) : (pos0 + delta);
+                const int pair0 = interleaved_rope ? lane : (2 * lane);
+                const int pair1 = interleaved_rope ? (lane + 32) : (2 * lane + 1);
                 float s0 = 0.0f, c0 = 0.0f, s1 = 0.0f, c1 = 0.0f;
-                detail::rope_sincos_cody_waite(2 * lane, pos, neg_2_log_theta_over_d, s0, c0);
-                detail::rope_sincos_cody_waite(2 * lane + 1, pos, neg_2_log_theta_over_d, s1, c1);
+                detail::rope_sincos_cody_waite(pair0, pos, neg_2_log_theta_over_d, s0, c0);
+                detail::rope_sincos_cody_waite(pair1, pos, neg_2_log_theta_over_d, s1, c1);
                 const float xa0 = __low2float(nlo), xa1 = __high2float(nlo);
                 const float xb0 = __low2float(nhi), xb1 = __high2float(nhi);
-                olo = __floats2bfloat162_rn(fmaf(xa0, c0, -xb0 * s0), fmaf(xa1, c1, -xb1 * s1));
-                ohi = __floats2bfloat162_rn(fmaf(xa0, s0, xb0 * c0), fmaf(xa1, s1, xb1 * c1));
+                if (interleaved_rope) {
+                    olo = __floats2bfloat162_rn(fmaf(xa0, c0, -xa1 * s0), fmaf(xa0, s0, xa1 * c0));
+                    ohi = __floats2bfloat162_rn(fmaf(xb0, c1, -xb1 * s1), fmaf(xb0, s1, xb1 * c1));
+                } else {
+                    olo = __floats2bfloat162_rn(fmaf(xa0, c0, -xb0 * s0), fmaf(xa1, c1, -xb1 * s1));
+                    ohi = __floats2bfloat162_rn(fmaf(xa0, s0, xb0 * c0), fmaf(xa1, s1, xb1 * c1));
+                }
             }
             store_head(olo, ohi, dst, dst_fp8, dst_fp8_scale, dst_i8, dst_i8_scales);
         }
@@ -1092,7 +1104,8 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
                           const int64_t* __restrict__ slot_rope_deltas_dev, int bucket_slots,
                           int q_heads, int kv_heads, int total_slots, int head_dim, int rotary_dim,
                           float eps, float neg_2_log_theta_over_d, bool apply_rope,
-                          QsaDirectKvStore kv_store, uint32_t zero_opaque) {
+                          QsaDirectKvStore kv_store, uint32_t zero_opaque, float q_scale,
+                          bool interleaved_rope, int q_head_stride) {
     __shared__ float smem[k_threads >> 5];
     __shared__ float s_rot[k_threads];
     __shared__ int64_t s_pos;
@@ -1197,11 +1210,13 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
     int8_t* dst_i8 = nullptr;
     uint16_t* dst_i8_scales = nullptr;
     const float* norm_w = nullptr;
+    float post_scale = 1.0f;
     if (slot < q_heads) {
         src = qg + static_cast<int64_t>(row_idx) * qg_row_stride +
-              static_cast<int64_t>(slot) * (2 * head_dim);
+              static_cast<int64_t>(slot) * static_cast<int64_t>(q_head_stride);
         dst = q_out + (static_cast<int64_t>(row_idx) * q_heads + slot) * head_dim;
         norm_w = q_norm_w;
+        post_scale = q_scale;
     } else {
         const int kh = slot - q_heads;
         src = k_src + static_cast<int64_t>(row_idx) * k_row_stride +
@@ -1240,7 +1255,8 @@ qsa_qkv_prep_slots_kernel(const __nv_bfloat16* qg, int qg_row_stride, const __nv
 
     slot_rmsnorm_neox_rope<k_threads>(src, norm_w, dst, head_dim, rotary_dim, eps,
                                       neg_2_log_theta_over_d, s_pos, apply_rope, smem, s_rot,
-                                      dst_fp8, dst_fp8_scale, dst_i8, dst_i8_scales);
+                                      dst_fp8, dst_fp8_scale, dst_i8, dst_i8_scales, post_scale,
+                                      interleaved_rope);
     kernels::pdl_launch_dependents();
 }
 
@@ -1516,7 +1532,8 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                        __nv_bfloat16* k_out, __nv_bfloat16* v_out, int tokens, int q_heads,
                        int kv_heads, int head_dim, int rotary_dim, float eps, float rope_theta,
                        int64_t pos0, const int64_t* pos_dev, bool apply_rope, cudaStream_t stream,
-                       const int8_t* tree_depth_dev, const QsaDirectKvStore* kv_store) {
+                       const int8_t* tree_depth_dev, const QsaDirectKvStore* kv_store,
+                       float q_scale, RopeKind rope_kind, int q_head_stride) {
     if (tokens <= 0) return;
     const QsaDirectKvStore kv = kv_store != nullptr ? *kv_store : QsaDirectKvStore{};
     const bool direct_kv = (kv.k_cache != nullptr && kv.v_cache != nullptr);
@@ -1542,14 +1559,17 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
         do_rope ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
                                      static_cast<double>(rotary_dim))
                 : 0.0f;
+    const int eff_q_head_stride = q_head_stride > 0 ? q_head_stride : (2 * head_dim);
+    const bool interleaved_rope = (rope_kind == RopeKind::interleaved);
     const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
     auto is_aligned_8 = [](const void* p) noexcept {
         return (reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u;
     };
     const bool use_hd128_warp =
         head_dim == 128 && (!do_rope || rotary_dim == 128) && is_aligned_8(qg) &&
-        (qg_row_stride & 3) == 0 && is_aligned_8(k_src) && (k_row_stride & 3) == 0 &&
-        is_aligned_8(q_out) && (q_norm_w == nullptr || is_aligned_8(q_norm_w)) &&
+        (qg_row_stride & 3) == 0 && (eff_q_head_stride & 3) == 0 && is_aligned_8(k_src) &&
+        (k_row_stride & 3) == 0 && is_aligned_8(q_out) &&
+        (q_norm_w == nullptr || is_aligned_8(q_norm_w)) &&
         (k_norm_w == nullptr || is_aligned_8(k_norm_w)) &&
         (direct_kv ? (is_aligned_8(v_src) && (v_row_stride & 3) == 0 && is_aligned_8(kv.k_cache) &&
                       is_aligned_8(kv.v_cache) &&
@@ -1565,13 +1585,15 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                 qsa_qkv_prep_bf16_hd128_warp_kernel<true>, warp_grid, dim3(128), 0, stream, use_pdl,
                 qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w,
                 q_out, k_out, v_out, q_heads, kv_heads, total_slots, total_head_slots, eps,
-                neg_2_log_theta_over_d, pos0, pos_dev, tree_depth_dev, kv));
+                neg_2_log_theta_over_d, pos0, pos_dev, tree_depth_dev, kv, q_scale,
+                interleaved_rope, eff_q_head_stride));
         } else {
             CUDA_CHECK(seppia::kernels::pdl_launch(
                 qsa_qkv_prep_bf16_hd128_warp_kernel<false>, warp_grid, dim3(128), 0, stream,
                 use_pdl, qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w,
                 k_norm_w, q_out, k_out, v_out, q_heads, kv_heads, total_slots, total_head_slots,
-                eps, neg_2_log_theta_over_d, pos0, pos_dev, tree_depth_dev, kv));
+                eps, neg_2_log_theta_over_d, pos0, pos_dev, tree_depth_dev, kv, q_scale,
+                interleaved_rope, eff_q_head_stride));
         }
         return;
     }
@@ -1580,7 +1602,8 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
         qsa_qkv_prep_bf16_kernel, dim3(grid), dim3(k_threads), 0, stream, use_pdl, qg,
         qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out, k_out,
         v_out, q_heads, kv_heads, total_slots, head_dim, rotary_dim, eps, neg_2_log_theta_over_d,
-        pos0, pos_dev, apply_rope, tree_depth_dev, kv));
+        pos0, pos_dev, apply_rope, tree_depth_dev, kv, q_scale, interleaved_rope,
+        eff_q_head_stride));
 }
 
 void gdn_compute_gates_strided(const __nv_bfloat16* ba, int ba_row_stride, const float* a_log,
@@ -1643,7 +1666,8 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
                              bool apply_rope, cudaStream_t stream,
                              const QsaDirectKvStore* kv_store,
                              const kernels::TreeSpec* slot_trees_dev,
-                             const int64_t* slot_rope_deltas_dev) {
+                             const int64_t* slot_rope_deltas_dev, float q_scale,
+                             RopeKind rope_kind, int q_head_stride) {
     if (bucket_slots <= 0 || max_rows <= 0) return;
     QsaDirectKvStore kv = kv_store != nullptr ? *kv_store : QsaDirectKvStore{};
     if (kv.k_cache != nullptr && kv.v_cache != nullptr) {
@@ -1667,16 +1691,20 @@ void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
     }
     const int total_slots = q_heads + 2 * kv_heads;
     const float neg_2_log_theta_over_d =
-        rotary_dim > 0 ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                                            static_cast<double>(rotary_dim))
-                       : 0.0f;
+        (apply_rope && rotary_dim > 0)
+            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                 static_cast<double>(rotary_dim))
+            : 0.0f;
+    const int eff_q_head_stride = q_head_stride > 0 ? q_head_stride : (2 * head_dim);
+    const bool interleaved_rope = (rope_kind == RopeKind::interleaved);
     const dim3 grid(static_cast<unsigned>(max_rows * total_slots));
     CUDA_CHECK(kernels::pdl_launch(qsa_qkv_prep_slots_kernel, grid, dim3(k_threads), 0, stream,
                                    kernels::pdl_device_enabled(), qg, qg_row_stride, k_src,
                                    k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out,
                                    k_out, v_out, slots_dev, slot_trees_dev, slot_rope_deltas_dev,
                                    bucket_slots, q_heads, kv_heads, total_slots, head_dim,
-                                   rotary_dim, eps, neg_2_log_theta_over_d, apply_rope, kv, 0u));
+                                   rotary_dim, eps, neg_2_log_theta_over_d, apply_rope, kv, 0u,
+                                   q_scale, interleaved_rope, eff_q_head_stride));
 }
 
 __global__ void __launch_bounds__(k_threads)

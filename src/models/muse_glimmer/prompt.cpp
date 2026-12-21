@@ -10,7 +10,7 @@ const PromptMetadata& prompt_metadata() noexcept {
 const text::ChatDialect& chat_dialect() noexcept {
     static constexpr text::ChatDialect k_dialect{
         .name = "muse_glimmer",
-        .framing = text::ChatFraming::structured_header,
+        .framing = text::ChatFraming::recipient_header,
         .effort_policy = text::EffortPolicy::passthrough,
         .strip_generation_tags = false,
         .require_template = true,
@@ -22,8 +22,8 @@ const text::ChatDialect& chat_dialect() noexcept {
         .probe_token_alt = k_message_token,
         .turn_open = k_start_token,
         .turn_close = k_eom_token,
-        .text_channel = {},
-        .thinking_channel = {},
+        .text_channel = "user",
+        .thinking_channel = "self",
         .tool_json_channel = {},
         .tool_text_channel = {},
         .tool_error_channel = {},
@@ -52,6 +52,13 @@ const text::ChatDialect& chat_dialect() noexcept {
         .tool_framing = text::ToolFraming::inline_xml,
         .tool_args_sep = {},
         .tool_call_id_sep = {},
+        .thinking_channel_alt = "commentary",
+        .recipient_prefix = k_recipient_prefix,
+        .message_sep = k_message_token,
+        .header_modifier_prefix = " constrain=",
+        .structured_output_header = k_structured_output_header,
+        .allow_bare_recipient_switch = true,
+        .inject_json_schema_in_system = true,
     };
     return k_dialect;
 }
