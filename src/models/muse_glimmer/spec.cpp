@@ -175,7 +175,17 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         int max_verify = std::min({verify_cap, rem_gen, rem_ctx});
         if (max_verify <= 0) break;
 
-        if (hook != nullptr && hook->before_round && !hook->before_round(pos, max_verify)) {
+        const bool is_nvfp4 =
+            !weights_->blocks.empty() &&
+            weights_->blocks[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
+        const int max_wide_rows =
+            (!is_nvfp4 || cfg_.facts.has_block_scaled_mma || cfg_.facts.has_fp8)
+                ? k_max_step_rows
+                : 64;
+        const int page_reserve_rows =
+            std::min({std::max(max_verify, max_wide_rows), rem_gen, rem_ctx});
+
+        if (hook != nullptr && hook->before_round && !hook->before_round(pos, page_reserve_rows)) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
@@ -209,13 +219,6 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                                  : std::min(max_verify - 1, kernels::head::k_fast_max_rows - 1);
 
         if (max_draft > 0 && fast_greedy_eligible) {
-            const bool is_nvfp4 =
-                !weights_->blocks.empty() &&
-                weights_->blocks[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
-            const int max_wide_rows =
-                (!is_nvfp4 || cfg_.facts.has_block_scaled_mma || cfg_.facts.has_fp8)
-                    ? k_max_step_rows
-                    : 64;
             constexpr int k_min_wide_draft_tokens = 15;
             const WideVerifyPolicy wide_policy{
                 .max_decode_m = k_max_decode_m,

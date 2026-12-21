@@ -752,9 +752,9 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
             (kv_store.kv_pos_dev != nullptr ? kv_store.kv_pos_dev[0] : kv_store.kv_pos0) + token;
         if (kv_store.block_tables == nullptr) return kv_pos;
         const int lp = static_cast<int>(kv_pos >> 4);
-        const int pp = (lp >= 0 && lp < kv_store.max_pages_per_slot)
-                           ? pdl_ldg_dep_i32(kv_store.block_tables + lp)
-                           : 0;
+        if (lp < 0 || lp >= kv_store.max_pages_per_slot) return -1;
+        const int pp = pdl_ldg_dep_i32(kv_store.block_tables + lp);
+        if (pp < 0) return -1;
         return (static_cast<int64_t>(pp) << 4) | (kv_pos & 15);
     };
     if (slot >= q_heads + kv_heads) {
@@ -765,6 +765,10 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
                              : __nv_bfloat16{};
         if (direct_kv) {
             const int64_t ptok = map_kv_ptok();
+            if (ptok < 0) {
+                seppia::kernels::pdl_trigger();
+                return;
+            }
             const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + vh;
             if (kv_store.kv_fmt == kv::Format::fp8) {
                 seppia::kernels::attn::detail::gqa_fp8_store_block<k_threads>(
@@ -809,6 +813,10 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
               static_cast<std::size_t>(kh) * head_dim;
         if (direct_kv) {
             const int64_t ptok = map_kv_ptok();
+            if (ptok < 0) {
+                seppia::kernels::pdl_trigger();
+                return;
+            }
             const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + kh;
             const std::size_t kv_base = tok_h * head_dim;
             if (kv_store.kv_fmt == kv::Format::fp8) {
@@ -859,19 +867,16 @@ qsa_qkv_prep_bf16_hd128_warp_kernel(
         const int slot = head_slot - token * total_slots;
         const bool direct_kv = (kv_store.k_cache != nullptr && kv_store.v_cache != nullptr);
 
-        auto map_kv_tok_h = [&](int head) -> std::size_t {
+        auto map_kv_ptok = [&]() -> int64_t {
             const int64_t kv_pos =
                 (kv_store.kv_pos_dev != nullptr ? kv_store.kv_pos_dev[0] : kv_store.kv_pos0) +
                 token;
-            int64_t ptok = kv_pos;
-            if (kv_store.block_tables != nullptr) {
-                const int lp = static_cast<int>(kv_pos >> 4);
-                const int pp = (lp >= 0 && lp < kv_store.max_pages_per_slot)
-                                   ? pdl_ldg_dep_i32(kv_store.block_tables + lp)
-                                   : 0;
-                ptok = (static_cast<int64_t>(pp) << 4) | (kv_pos & 15);
-            }
-            return static_cast<std::size_t>(ptok) * kv_heads + head;
+            if (kv_store.block_tables == nullptr) return kv_pos;
+            const int lp = static_cast<int>(kv_pos >> 4);
+            if (lp < 0 || lp >= kv_store.max_pages_per_slot) return -1;
+            const int pp = pdl_ldg_dep_i32(kv_store.block_tables + lp);
+            if (pp < 0) return -1;
+            return (static_cast<int64_t>(pp) << 4) | (kv_pos & 15);
         };
 
         auto store_head = [&](__nv_bfloat162 olo, __nv_bfloat162 ohi, __nv_bfloat16* dst,
@@ -885,7 +890,7 @@ qsa_qkv_prep_bf16_hd128_warp_kernel(
                 seppia::kernels::attn::detail::gqa_i8_store_warp_hd128(
                     __low2float(olo), __high2float(olo), __low2float(ohi), __high2float(ohi), lane,
                     dst_i8, dst_i8_scales);
-            } else {
+            } else if (dst != nullptr) {
                 *reinterpret_cast<__nv_bfloat162*>(dst + 2 * lane) = olo;
                 *reinterpret_cast<__nv_bfloat162*>(dst + 64 + 2 * lane) = ohi;
             }
@@ -909,18 +914,21 @@ qsa_qkv_prep_bf16_hd128_warp_kernel(
         if (is_q) {
             dst = q_out + (static_cast<std::size_t>(token) * q_heads + slot) * 128u;
         } else if (direct_kv) {
-            const std::size_t tok_h = map_kv_tok_h(kv_h);
-            void* cache_base = is_v ? kv_store.v_cache : kv_store.k_cache;
-            if (kv_store.kv_fmt == kv::Format::fp8) {
-                dst_fp8 = static_cast<uint8_t*>(cache_base) + tok_h * 128u;
-                auto& pair_sc = static_cast<float2*>(kv_store.aux_cache)[tok_h];
-                dst_fp8_scale = is_v ? &pair_sc.y : &pair_sc.x;
-            } else if (kv_store.kv_fmt == kv::Format::int8) {
-                dst_i8 = static_cast<int8_t*>(cache_base) + tok_h * 128u;
-                dst_i8_scales =
-                    static_cast<uint16_t*>(kv_store.aux_cache) + tok_h * 8u + (is_v ? 4u : 0u);
-            } else {
-                dst = static_cast<__nv_bfloat16*>(cache_base) + tok_h * 128u;
+            const int64_t ptok = map_kv_ptok();
+            if (ptok >= 0) {
+                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + kv_h;
+                void* cache_base = is_v ? kv_store.v_cache : kv_store.k_cache;
+                if (kv_store.kv_fmt == kv::Format::fp8) {
+                    dst_fp8 = static_cast<uint8_t*>(cache_base) + tok_h * 128u;
+                    auto& pair_sc = static_cast<float2*>(kv_store.aux_cache)[tok_h];
+                    dst_fp8_scale = is_v ? &pair_sc.y : &pair_sc.x;
+                } else if (kv_store.kv_fmt == kv::Format::int8) {
+                    dst_i8 = static_cast<int8_t*>(cache_base) + tok_h * 128u;
+                    dst_i8_scales =
+                        static_cast<uint16_t*>(kv_store.aux_cache) + tok_h * 8u + (is_v ? 4u : 0u);
+                } else {
+                    dst = static_cast<__nv_bfloat16*>(cache_base) + tok_h * 128u;
+                }
             }
         } else {
             dst = (is_v ? v_out : k_out) +

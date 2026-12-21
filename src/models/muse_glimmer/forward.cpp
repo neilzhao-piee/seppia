@@ -135,8 +135,8 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
         (tree_spec_dev != nullptr && !is_batched) ? tree_spec_dev->depth : nullptr;
     const uint64_t* const tree_mask_dev =
         (tree_spec_dev != nullptr && !is_batched) ? tree_spec_dev->attn_mask : nullptr;
-    const bool use_fused_sandwich = !is_prefill && rows <= k_max_step_rows &&
-                                    !edit_plan_.is_active() && hidden <= 8192 && ((hidden & 3) == 0);
+    const bool use_fused_sandwich =
+        !edit_plan_.is_active() && hidden <= 8192 && ((hidden & 3) == 0);
     if (use_fused_sandwich && arch.num_layers > 0) {
         nn::Tensor<const __nv_bfloat16> h0_view{h.data, rows, hidden};
         nn::Tensor<__nv_bfloat16> xn0_view{x_norm.data, rows, hidden};
@@ -147,10 +147,12 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
     auto make_step_linear = [&](const weights::Dense& w, int cur_rows) noexcept -> nn::Linear {
         weights::Dense dw = w;
         int chunk = 4096;
-        if (!is_prefill && cur_rows <= 64 && dw.format == weights::DenseFormat::nvfp4) {
+        if (!is_prefill &&
+            (cur_rows <= kernels::dense::k_mx_mma_max_m || (is_batched && cur_rows <= 64)) &&
+            dw.format == weights::DenseFormat::nvfp4) {
             dw.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
             if (cur_rows > kernels::dense::k_mx_mma_max_m) {
-                chunk = 32;
+                chunk = kernels::dense::k_mx_mma_max_m;
             }
         }
         return nn::Linear{dw, nullptr, &facts(), &paths(), chunk};
@@ -726,7 +728,8 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
         nn::Tensor<__nv_bfloat16> xn_act{x_norm.data, active_rows, hidden};
         nn::Tensor<__nv_bfloat16> sub_act{sub_out.data, active_rows, hidden};
         nn::Mlp mlp_run = blk.mlp;
-        if (!is_prefill && active_rows <= 64) {
+        if (!is_prefill &&
+            (active_rows <= kernels::dense::k_mx_mma_max_m || (is_batched && active_rows <= 64))) {
             if (mlp_run.fc1.w.format == weights::DenseFormat::nvfp4) {
                 mlp_run.fc1.w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
             }
@@ -737,7 +740,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                 mlp_run.fc2.w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
             }
             if (active_rows > kernels::dense::k_mx_mma_max_m) {
-                mlp_run.chunk_rows = 32;
+                mlp_run.chunk_rows = kernels::dense::k_mx_mma_max_m;
             }
         }
 
@@ -819,11 +822,20 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
     }
 
     const int out_rows = (key.head_kind == StepHeadKind::prefill_last) ? 1 : active_rows;
+    const bool sandwich_last_tail = use_fused_sandwich && arch.num_layers > 0 &&
+                                    key.head_kind == StepHeadKind::prefill_last && !cropped_last &&
+                                    active_rows > 1;
     nn::Tensor<__nv_bfloat16> y_final =
-        (y_final_out != nullptr) ? nn::Tensor<__nv_bfloat16>{y_final_out, out_rows, hidden}
-                                 : (use_fused_sandwich && arch.num_layers > 0
-                                        ? nn::Tensor<__nv_bfloat16>{x_norm.data, out_rows, hidden}
-                                        : c.alloc<__nv_bfloat16>(out_rows, hidden));
+        (y_final_out != nullptr)
+            ? nn::Tensor<__nv_bfloat16>{y_final_out, out_rows, hidden}
+            : (use_fused_sandwich && arch.num_layers > 0
+                   ? nn::Tensor<__nv_bfloat16>{
+                         x_norm.data + (sandwich_last_tail
+                                            ? static_cast<std::size_t>(active_rows - 1) *
+                                                  static_cast<std::size_t>(hidden)
+                                            : std::size_t{0}),
+                         out_rows, hidden}
+                   : c.alloc<__nv_bfloat16>(out_rows, hidden));
     if (!(use_fused_sandwich && arch.num_layers > 0)) {
         if (key.head_kind == StepHeadKind::prefill_last && !cropped_last && active_rows > 1) {
             auto h_last = c.alloc<__nv_bfloat16>(1, hidden);
@@ -911,7 +923,7 @@ void Runtime::measure_and_alloc_decode_scratch() {
             peak = std::max(peak, m.total_bytes());
         }
     }
-    const int chunk_sz = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, 512);
+    const int chunk_sz = prefill_chunk_cap(true);
     peak = std::max(peak, measure_prefill_scratch_bytes(chunk_sz));
     if (state_->decode_scratch.capacity_bytes() < peak) {
         invalidate_step_graphs();
@@ -1148,7 +1160,7 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
         max_pages = bt != nullptr ? state_->max_pages_per_slot : 0;
     }
 
-    const int chunk_sz = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, 512);
+    const int chunk_sz = prefill_chunk_cap();
     ensure_prefill_scratch(std::min(n_tok, chunk_sz));
 
     std::vector<EncodedVisionImage> enc_imgs;
@@ -1426,7 +1438,7 @@ void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         }
     }
     if (has_pruned) {
-        for (int wr : {16, 32, 64, 128}) {
+        for (int wr : {8, 12, 16, 24, 32, 48, 64, 96, 128}) {
             if (!warm_solo(wr, StepHeadKind::pruned_argmax, StepKind::wide_verify, true, false,
                            rec_taps)) {
                 return;

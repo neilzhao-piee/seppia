@@ -1348,12 +1348,14 @@ void DFlash2::init_shortlist(Stream stream) {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        int chosen_tier = -1;
         int chosen_vocab = 0;
         std::size_t chosen_bytes = 0;
         for (int t = pref_tier; t >= 0; --t) {
             const int cand_vocab = tiers_[static_cast<std::size_t>(t)].hot_offset;
             const std::size_t cand_bytes = q4_lm_head_bytes(cand_vocab, shared_.unembed.cols);
             if (should_build_compact_q4(free_bytes, vram_reserve_bytes_, cand_bytes)) {
+                chosen_tier = t;
                 chosen_vocab = cand_vocab;
                 chosen_bytes = cand_bytes;
                 break;
@@ -1367,6 +1369,14 @@ void DFlash2::init_shortlist(Stream stream) {
         } else {
             perf::state().note("dflash2_compact_q4_skipped_vram",
                                "tight VRAM headroom; skipping compact Q4 shortlist");
+        }
+        if (shared_.unembed.layout == weights::DenseLayout::s8tc_16x32) {
+            const int keep_pruned = (chosen_tier >= 0) ? (chosen_tier + 1) : 0;
+            if (keep_pruned < pruned_tiers) {
+                tiers_[static_cast<std::size_t>(keep_pruned)] =
+                    ShortlistTier{valid_vocab_, valid_vocab_, nullptr, 0};
+                num_tiers_ = keep_pruned + 1;
+            }
         }
     }
     cuda::sync_setup(stream);

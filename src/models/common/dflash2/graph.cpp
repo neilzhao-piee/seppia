@@ -779,6 +779,40 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                             hw.row_map);
                     }
                 }
+            } else if (pruned_hw.row_map == nullptr && v.lm_head.facts != nullptr &&
+                       v.lm_head.paths != nullptr &&
+                       seppia::kernels::dense::supports_mx_mma(
+                           pruned_hw,
+                           std::min({num_pred, gemv_strip, seppia::kernels::dense::k_mx_mma_max_m}),
+                           *v.lm_head.facts, *v.lm_head.paths)) {
+                const int mx_strip =
+                    std::min({num_pred, gemv_strip, seppia::kernels::dense::k_mx_mma_max_m});
+                auto mx_sc = c.scope();
+                auto y_bf16 = c.alloc<__nv_bfloat16>(mx_strip, pruned_hw.rows);
+                const std::size_t mx_ws_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
+                    pruned_hw.rows, hidden, mx_strip, *v.lm_head.facts, false);
+                auto mx_ws = mx_ws_bytes > 0 ? c.alloc_ws(mx_ws_bytes) : nn::Workspace{};
+                if (!c.is_measuring()) {
+                    const seppia::kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
+                    for (int m_off = 0; m_off < num_pred; m_off += mx_strip) {
+                        const int chunk = std::min(mx_strip, num_pred - m_off);
+                        seppia::kernels::dense::mx_mma_bf16(
+                            pred_hidden.data + static_cast<std::size_t>(m_off) * hidden_u, chunk,
+                            pruned_hw, y_bf16.data, *v.lm_head.facts, *v.lm_head.paths, c.stream,
+                            mws);
+                        seppia::kernels::norm::bf16_to_f32(
+                            y_bf16.data, logits.data,
+                            static_cast<std::size_t>(chunk) *
+                                static_cast<std::size_t>(pruned_hw.rows),
+                            c.stream);
+                        kernels::topk_candidates(
+                            logits.data, chunk, v.valid_vocab, logits.cols, top_k,
+                            cfg.output_multiplier, pre_cap, stage_vals.data, stage_ids.data,
+                            cand_ids.data + static_cast<std::size_t>(m_off) * top_k_u,
+                            unary_logits.data + static_cast<std::size_t>(m_off) * top_k_u, c.stream,
+                            hw.row_map);
+                    }
+                }
             } else {
                 const bool need_dequant =
                     pruned_hw.format != weights::DenseFormat::bf16 || pruned_hw.row_map != nullptr;

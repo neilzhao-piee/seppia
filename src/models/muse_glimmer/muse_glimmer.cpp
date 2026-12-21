@@ -176,13 +176,23 @@ void Runtime::bind_drafter(draft::Drafter* drafter) {
     invalidate_step_graphs();
 }
 
+int Runtime::prefill_chunk_cap(bool for_init) const noexcept {
+    const bool is_nvfp4 =
+        weights_ != nullptr && !weights_->blocks.empty() &&
+        weights_->blocks[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
+    const bool roomy_vram = cfg_.facts.vram_bytes >= (std::size_t{26} << 30);
+    const int max_chunk =
+        (roomy_vram || is_nvfp4) ? 2048 : ((!for_init && drafter_ == nullptr) ? 1024 : 512);
+    return std::clamp(cfg_.profile.prefill_chunk_tokens, 64, max_chunk);
+}
+
 std::size_t Runtime::finalize_reserve_bytes() const noexcept {
     std::size_t total = std::size_t{256} << 20;
     if (cfg_.use_pruned_unembed && !state_->pruned_unembed.ready) {
         total += state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
     }
     try {
-        const int chunk = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, 512);
+        const int chunk = prefill_chunk_cap(true);
         const std::size_t need = measure_prefill_scratch_bytes(chunk);
         const std::size_t have = state_->decode_scratch.capacity_bytes();
         if (need > have) total += (need - have);
