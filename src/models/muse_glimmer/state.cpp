@@ -243,6 +243,8 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         st.kv_aux[f] = nullptr;
     }
     st.kv_fixed_arena = cuda::Arena{};
+    st.seal_stash_arena = cuda::Arena{};
+    st.seal_kv_stash.fill(nullptr);
     st.swa_ring_arena = cuda::Arena{};
     st.swa_stash_arena = cuda::Arena{};
     st.slot_meta_arena = cuda::Arena{};
@@ -278,8 +280,24 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             st.kv_k_win[f] = p; p += wb;
             st.kv_v_win[f] = p; p += wb;
         }
+        const std::size_t seal_row_bytes =
+            std::size_t{2} * static_cast<std::size_t>(arch.kv_heads) *
+            static_cast<std::size_t>(arch.head_dim) * sizeof(uint16_t);
+        const std::size_t seal_layer_bytes =
+            math::align_up(static_cast<std::size_t>(k_max_step_rows) * seal_row_bytes, k_align);
+        const std::size_t seal_stash_total =
+            static_cast<std::size_t>(st.num_full) * seal_layer_bytes;
+        st.seal_stash_arena = cuda::Arena(seal_stash_total);
+        CUDA_CHECK(cudaMemsetAsync(st.seal_stash_arena.data(), 0, seal_stash_total, stream_.get()));
+        auto* sbase = static_cast<std::byte*>(st.seal_stash_arena.data());
+        for (int f = 0; f < st.num_full; ++f) {
+            st.seal_kv_stash[static_cast<std::size_t>(f)] =
+                sbase + static_cast<std::size_t>(f) * seal_layer_bytes;
+        }
     } else {
         st.kv_fixed_arena = cuda::Arena{};
+        st.seal_stash_arena = cuda::Arena{};
+        st.seal_kv_stash.fill(nullptr);
         st.sink_slot_stride = 0;
         st.win_slot_stride = 0;
         for (int f = 0; f < kv::k_max_full_visits; ++f) {
@@ -560,12 +578,14 @@ BatchSpec Runtime::batch_spec() const noexcept {
     const std::size_t logits_b = static_cast<std::size_t>(model_.vocab_size) * sizeof(float);
     const std::size_t slot_b = ckpt_b + sampler_slot_b + bt_b + logits_b;
     const int reported_max_slots = st.batch_pool_initialized ? st.max_slots : 32;
-    const int reported_ckpt_slots = st.batch_pool_initialized ? st.checkpoint_slots : 16;
+    const BranchMode branch_mode = batch_branch_mode(st.num_swa, st.kv_fmt);
+    const int reported_ckpt_slots = batch_checkpoint_slots(
+        st.batch_pool_initialized, st.checkpoint_slots, st.num_swa, st.kv_fmt);
     const int reported_verify_rows =
         st.batch_pool_initialized ? std::min(st.batch_logits_rows, k_max_spec_verify_rows)
                                   : k_max_spec_verify_rows;
     return BatchSpec{
-        .branch_mode = st.num_swa > 0 ? BranchMode::checkpointed : BranchMode::any_page,
+        .branch_mode = branch_mode,
         .page_tokens = pt,
         .min_prefix_align_tokens = pt,
         .max_slots = reported_max_slots,
@@ -585,7 +605,9 @@ BatchSpec Runtime::batch_spec() const noexcept {
         .has_offloaded_experts = false,
         .supports_device_drafts = (weights_ != nullptr && !weights_->embed_on_host),
         .supports_batch_trees = (weights_ != nullptr && !weights_->embed_on_host &&
-                                 st.dev_batch_slot_trees != nullptr),
+                                 st.dev_batch_slot_trees != nullptr &&
+                                 (!kv::is_sealed(st.kv_fmt) || st.num_full == 0 ||
+                                  st.seal_kv_stash[0] != nullptr)),
     };
 }
 

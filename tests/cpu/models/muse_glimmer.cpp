@@ -324,6 +324,41 @@ void test_json_and_gguf_probe() {
     fpin.profile.precision.kv = kv::Format::seal4;
     const gpu::ModelFootprint fp_seal = models::probe_footprint(det_hf, fpin);
     SEPPIA_TEST_CHECK(fp_seal.bytes_per_checkpoint > (std::size_t{78} << 20));
+
+    for (const kv::Format fmt :
+         {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+        SEPPIA_TEST_EQ(mg::batch_branch_mode(0, fmt), models::BranchMode::checkpointed);
+        SEPPIA_TEST_CHECK(mg::batch_checkpoint_slots(false, 0, 0, fmt) > 0);
+        SEPPIA_TEST_EQ(mg::batch_branch_mode(39, fmt), models::BranchMode::checkpointed);
+    }
+    for (const kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8}) {
+        SEPPIA_TEST_EQ(mg::batch_branch_mode(0, fmt), models::BranchMode::any_page);
+        SEPPIA_TEST_EQ(mg::batch_checkpoint_slots(false, 0, 0, fmt), 0);
+        SEPPIA_TEST_EQ(mg::batch_branch_mode(39, fmt), models::BranchMode::checkpointed);
+        SEPPIA_TEST_CHECK(mg::batch_checkpoint_slots(false, 0, 39, fmt) > 0);
+    }
+
+    const auto full_only_dir = tmp.child("hf_full_only");
+    nlohmann::json full_only_cfg = make_muse_glimmer_config_json(4, false);
+    full_only_cfg["text_config"]["layer_types"] = {
+        "full_attention", "full_attention", "full_attention", "full_attention"};
+    full_only_cfg["text_config"]["layer_rope_theta"] = {0.0f, 0.0f, 0.0f, 0.0f};
+    test::write_text_file(full_only_dir / "config.json", full_only_cfg.dump());
+    const models::DetectedModel det_full_only = models::detect_model(full_only_dir);
+    SEPPIA_TEST_EQ(det_full_only.config.sliding_visits, 0);
+    SEPPIA_TEST_EQ(det_full_only.config.full_visits, 4);
+    models::FootprintProbeInput fpin_full{};
+    fpin_full.config = det_full_only.config;
+    fpin_full.facts.cc_major = 12;
+    fpin_full.facts.has_fp8 = true;
+    fpin_full.profile.precision.kv = kv::Format::seal4;
+    const gpu::ModelFootprint fp_full_seal = models::probe_footprint(det_full_only, fpin_full);
+    SEPPIA_TEST_CHECK(fp_full_seal.has_slot_checkpoints);
+    SEPPIA_TEST_CHECK(fp_full_seal.bytes_per_checkpoint > 0);
+    fpin_full.profile.precision.kv = kv::Format::fp8;
+    const gpu::ModelFootprint fp_full_fp8 = models::probe_footprint(det_full_only, fpin_full);
+    SEPPIA_TEST_CHECK(!fp_full_fp8.has_slot_checkpoints);
+    SEPPIA_TEST_EQ(fp_full_fp8.bytes_per_checkpoint, std::size_t{0});
 }
 
 void test_hf_canonical_legacy_and_gguf_names() {

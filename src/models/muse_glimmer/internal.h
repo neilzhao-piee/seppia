@@ -252,6 +252,7 @@ struct State {
     PendingSwaState pending_swa{};
 
     cuda::Arena kv_fixed_arena;
+    cuda::Arena seal_stash_arena;
     cuda::VmmReservoir kv_reservoir;
     cuda::DmaBatch park_dma;
     std::array<cuda::Heap, kv::k_max_full_visits> kv_k_heaps;
@@ -264,6 +265,7 @@ struct State {
     void* kv_v_sink[kv::k_max_full_visits]{};
     void* kv_k_win[kv::k_max_full_visits]{};
     void* kv_v_win[kv::k_max_full_visits]{};
+    std::array<void*, kv::k_max_full_visits> seal_kv_stash{};
 
     int max_slots = 1;
     int max_kv_pages = 0;

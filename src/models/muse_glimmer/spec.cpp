@@ -190,9 +190,11 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             !weights_->blocks.empty() &&
             weights_->blocks[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
         const int max_wide_rows =
-            (!is_nvfp4 || cfg_.facts.has_block_scaled_mma || cfg_.facts.has_fp8)
-                ? k_max_step_rows
-                : 64;
+            kv::is_sealed(st.kv_fmt)
+                ? k_max_decode_m
+                : ((!is_nvfp4 || cfg_.facts.has_block_scaled_mma || cfg_.facts.has_fp8)
+                       ? k_max_step_rows
+                       : 64);
         const int page_reserve_rows =
             std::min({std::max(max_verify, max_wide_rows), rem_gen, rem_ctx});
 
@@ -229,7 +231,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             fast_greedy_eligible ? (max_verify - 1)
                                  : std::min(max_verify - 1, kernels::head::k_fast_max_rows - 1);
 
-        if (max_draft > 0 && fast_greedy_eligible) {
+        if (max_draft > 0 && fast_greedy_eligible && !kv::is_sealed(st.kv_fmt)) {
             constexpr int k_min_wide_draft_tokens = 15;
             const WideVerifyPolicy wide_policy{
                 .max_decode_m = k_max_decode_m,
@@ -291,6 +293,9 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         }
 
         const int m = 1 + k_draft;
+        SEPPIA_CHECK(!kv::is_sealed(st.kv_fmt) || m <= k_max_decode_m,
+                     "muse_glimmer::run_spec_decode: sealed KV solo verify width exceeds "
+                     "k_max_decode_m");
         batch_toks[0] = anchor;
         if (!used_device_handoff && !is_tree) {
             for (int i = 0; i < k_draft; ++i) {

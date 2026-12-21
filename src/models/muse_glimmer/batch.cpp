@@ -303,6 +303,8 @@ BatchResult Runtime::step_batch(const BatchRequest& req) {
                 kernels::attn::gqa_compact_kv_slots(cargs, stream);
             }
         } else {
+            static_assert(k_max_spec_verify_rows <=
+                          kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
             kernels::attn::GqaSealStepSlots seal{
                 .format = state_->kv_fmt,
                 .layers = state_->num_full,
@@ -323,6 +325,24 @@ BatchResult Runtime::step_batch(const BatchRequest& req) {
             std::copy_n(state_->kv_k_win, state_->num_full, seal.k_win_base);
             std::copy_n(state_->kv_v_win, state_->num_full, seal.v_win_base);
             kernels::attn::gqa_seal_step_slots(seal, stream);
+
+            kernels::attn::GqaSealCommitSlots commit{
+                .layers = state_->num_full,
+                .slots_dev = state_->batch_sampler.slot_inputs_dev(),
+                .slot_accepted_dev = state_->batch_sampler.slot_accepted_tokens_dev(),
+                .slot_commits_dev =
+                    use_batch_tree ? state_->batch_sampler.slot_tree_commits_dev() : nullptr,
+                .bucket_slots = capture_slots,
+                .sink_slot_stride_bytes = state_->sink_slot_stride,
+                .win_slot_stride_bytes = state_->win_slot_stride,
+                .shape = gshape,
+            };
+            std::copy_n(state_->seal_kv_stash.data(), state_->num_full, commit.seal_kv_stash);
+            std::copy_n(state_->kv_k_sink, state_->num_full, commit.k_sink_base);
+            std::copy_n(state_->kv_v_sink, state_->num_full, commit.v_sink_base);
+            std::copy_n(state_->kv_k_win, state_->num_full, commit.k_win_base);
+            std::copy_n(state_->kv_v_win, state_->num_full, commit.v_win_base);
+            kernels::attn::gqa_seal_commit_slots(commit, stream);
         }
     }
 

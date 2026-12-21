@@ -183,7 +183,7 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
             : std::size_t{0};
     const std::size_t slot_state_bytes = swa_bytes + seal_bytes;
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, slot_state_bytes);
-    fp.has_slot_checkpoints = true;
+    fp.has_slot_checkpoints = (slot_state_bytes > 0);
     fp.bytes_per_checkpoint = slot_state_bytes;
 
     if (arch.has_vision || (in.vision_path.has_value() && !in.vision_path->empty())) {

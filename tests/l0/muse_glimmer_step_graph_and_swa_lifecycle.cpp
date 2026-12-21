@@ -61,14 +61,26 @@ void write_safetensors(const std::filesystem::path& path, const std::vector<StEn
 }
 
 StEntry make_bf16(const std::string& name, std::vector<int64_t> shape, float val,
-                  uint32_t salt = 0) {
+                  uint32_t salt = 0, bool aperiodic = false) {
     std::size_t n = 1;
     for (int64_t d : shape) n *= static_cast<std::size_t>(d);
     std::vector<std::byte> b(n * 2);
     for (std::size_t i = 0; i < n; ++i) {
-        const float jitter =
-            0.7f + 0.5f * std::sin(static_cast<float>((i * 5 + salt) % 127) * 0.37f);
-        const uint16_t v = f32_to_bf16(val * jitter);
+        float w = 0.0f;
+        if (aperiodic) {
+            uint64_t z = (static_cast<uint64_t>(i) + 1ULL) * 0x9E3779B97F4A7C15ULL +
+                         static_cast<uint64_t>(salt) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            z ^= (z >> 31);
+            const float u = static_cast<float>(z & 0xFFFFu) / 32768.0f - 1.0f;
+            w = val * u;
+        } else {
+            const float jitter =
+                0.7f + 0.5f * std::sin(static_cast<float>((i * 5 + salt) % 127) * 0.37f);
+            w = val * jitter;
+        }
+        const uint16_t v = f32_to_bf16(w);
         std::memcpy(b.data() + i * 2, &v, 2);
     }
     return {name, "BF16", std::move(shape), std::move(b)};
@@ -84,7 +96,8 @@ StEntry make_f32(const std::string& name, std::vector<int64_t> shape, float val)
     return {name, "F32", std::move(shape), std::move(b)};
 }
 
-void build_tiny_muse_glimmer_dir(const std::filesystem::path& dir) {
+void build_tiny_muse_glimmer_dir(const std::filesystem::path& dir, bool all_full = false,
+                                 bool aperiodic = false) {
     constexpr int k_h = 256;
     constexpr int k_layers = 4;
     constexpr int k_qh = 16;
@@ -93,6 +106,14 @@ void build_tiny_muse_glimmer_dir(const std::filesystem::path& dir) {
     constexpr int k_inter = 512;
     constexpr int k_vocab = 256;
     constexpr int k_win = 16;
+
+    nlohmann::json layer_types = nlohmann::json::array();
+    nlohmann::json layer_rope_theta = nlohmann::json::array();
+    for (int l = 0; l < k_layers; ++l) {
+        const bool is_sliding = !all_full && (l < k_layers - 1);
+        layer_types.push_back(is_sliding ? "sliding_attention" : "full_attention");
+        layer_rope_theta.push_back(is_sliding ? 500000.0 : 0.0);
+    }
 
     nlohmann::json cfg = {
         {"architectures", {"MuseGlimmerForConditionalGeneration"}},
@@ -114,17 +135,18 @@ void build_tiny_muse_glimmer_dir(const std::filesystem::path& dir) {
              {"qk_scale_factor", 3.87},
              {"output_multiplier", 0.19611613513818404},
              {"final_logit_softcapping", 20.0},
-             {"layer_types",
-              {"sliding_attention", "sliding_attention", "sliding_attention", "full_attention"}},
-             {"layer_rope_theta", {500000.0, 500000.0, 500000.0, 0.0}},
+             {"layer_types", std::move(layer_types)},
+             {"layer_rope_theta", std::move(layer_rope_theta)},
          }},
     };
     std::ofstream(dir / "config.json") << cfg.dump(2);
 
     std::vector<StEntry> ts;
-    ts.push_back(make_bf16("model.language_model.embed_tokens.weight", {k_vocab, k_h}, 0.08f, 1));
+    ts.push_back(make_bf16("model.language_model.embed_tokens.weight", {k_vocab, k_h},
+                           aperiodic ? 0.20f : 0.08f, 1, aperiodic));
     ts.push_back(make_f32("model.language_model.norm.weight", {k_h}, 1.0f));
-    ts.push_back(make_bf16("lm_head.weight", {k_vocab, k_h}, 0.06f, 2));
+    ts.push_back(
+        make_bf16("lm_head.weight", {k_vocab, k_h}, aperiodic ? 0.50f : 0.06f, 2, aperiodic));
 
     for (int l = 0; l < k_layers; ++l) {
         const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
@@ -133,15 +155,21 @@ void build_tiny_muse_glimmer_dir(const std::filesystem::path& dir) {
         ts.push_back(make_f32(p + "post_attention_layernorm.weight", {k_h}, 0.0f));
         ts.push_back(make_f32(p + "pre_feedforward_layernorm.weight", {k_h}, 0.0f));
         ts.push_back(make_f32(p + "post_feedforward_layernorm.weight", {k_h}, 0.0f));
-        ts.push_back(make_bf16(p + "self_attn.q_proj.weight", {k_qh * k_hd, k_h}, 0.03f, s + 1));
-        ts.push_back(make_bf16(p + "self_attn.k_proj.weight", {k_kvh * k_hd, k_h}, 0.03f, s + 2));
-        ts.push_back(make_bf16(p + "self_attn.v_proj.weight", {k_kvh * k_hd, k_h}, 0.03f, s + 3));
         ts.push_back(
-            make_bf16(p + "self_attn.gate_proj.weight", {k_qh * k_hd, k_h}, 0.03f, s + 4));
-        ts.push_back(make_bf16(p + "self_attn.o_proj.weight", {k_h, k_qh * k_hd}, 0.03f, s + 5));
-        ts.push_back(make_bf16(p + "mlp.gate_proj.weight", {k_inter, k_h}, 0.03f, s + 6));
-        ts.push_back(make_bf16(p + "mlp.up_proj.weight", {k_inter, k_h}, 0.03f, s + 7));
-        ts.push_back(make_bf16(p + "mlp.down_proj.weight", {k_h, k_inter}, 0.03f, s + 8));
+            make_bf16(p + "self_attn.q_proj.weight", {k_qh * k_hd, k_h}, 0.03f, s + 1, aperiodic));
+        ts.push_back(
+            make_bf16(p + "self_attn.k_proj.weight", {k_kvh * k_hd, k_h}, 0.03f, s + 2, aperiodic));
+        ts.push_back(
+            make_bf16(p + "self_attn.v_proj.weight", {k_kvh * k_hd, k_h}, 0.03f, s + 3, aperiodic));
+        ts.push_back(make_bf16(p + "self_attn.gate_proj.weight", {k_qh * k_hd, k_h}, 0.03f, s + 4,
+                               aperiodic));
+        ts.push_back(
+            make_bf16(p + "self_attn.o_proj.weight", {k_h, k_qh * k_hd}, 0.03f, s + 5, aperiodic));
+        ts.push_back(
+            make_bf16(p + "mlp.gate_proj.weight", {k_inter, k_h}, 0.03f, s + 6, aperiodic));
+        ts.push_back(make_bf16(p + "mlp.up_proj.weight", {k_inter, k_h}, 0.03f, s + 7, aperiodic));
+        ts.push_back(
+            make_bf16(p + "mlp.down_proj.weight", {k_h, k_inter}, 0.03f, s + 8, aperiodic));
     }
     write_safetensors(dir / "model.safetensors", ts);
 }
@@ -420,6 +448,286 @@ void test_checkpoint_reuse_prefill_parity_and_warm_graphs() {
     SEPPIA_TEST_CHECK(rt.step_graph_cache_size() > 0);
 }
 
+class WideProbeDrafter final : public draft::Drafter {
+  public:
+    explicit WideProbeDrafter(int vocab_size) : vocab_(vocab_size) {
+        std::vector<int32_t> draft_vals(8);
+        for (int i = 0; i < 8; ++i) draft_vals[static_cast<std::size_t>(i)] = (i * 13 + 7) % vocab_;
+        draft_dev_ = cuda::DeviceBuffer(draft_vals.size() * sizeof(int32_t));
+        CUDA_CHECK(cudaMemcpy(draft_dev_.data(), draft_vals.data(),
+                              draft_vals.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+
+    draft::Kind kind() const noexcept override { return draft::Kind::suffix; }
+    bool has_taps() const noexcept override { return false; }
+    int max_tokens() const noexcept override { return 8; }
+    uint64_t fingerprint_hash() const noexcept override { return 0x51A7ULL; }
+    draft::Proposal proposal_buffers() const noexcept override { return make_prop(); }
+    void reset(Stream) override {}
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return make_prop(); }
+    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+                            uint64_t, Stream) override {
+        return make_prop();
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+
+    int wide_draft_tokens(std::span<int32_t> out, float) const noexcept override {
+        ++wide_probe_calls_;
+        const int take = std::min<int>(static_cast<int>(out.size()), 64);
+        for (int i = 0; i < take; ++i) out[static_cast<std::size_t>(i)] = (i * 5 + 1) % vocab_;
+        return take;
+    }
+    void on_wide_round(int, int) noexcept override { ++wide_rounds_; }
+
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+
+    int wide_probe_calls() const noexcept { return wide_probe_calls_; }
+    int wide_rounds() const noexcept { return wide_rounds_; }
+
+  private:
+    draft::Proposal make_prop() const noexcept {
+        draft::Proposal p{};
+        p.tokens_dev = static_cast<const int32_t*>(draft_dev_.data());
+        p.max_tokens = 8;
+        p.host_count = 8;
+        return p;
+    }
+
+    int vocab_ = 256;
+    cuda::DeviceBuffer draft_dev_;
+    mutable int wide_probe_calls_ = 0;
+    int wide_rounds_ = 0;
+};
+
+int32_t argmax_host(const std::vector<float>& logits) {
+    int32_t best = 0;
+    for (std::size_t i = 1; i < logits.size(); ++i) {
+        if (logits[i] > logits[static_cast<std::size_t>(best)]) best = static_cast<int32_t>(i);
+    }
+    return best;
+}
+
+void test_sealed_kv_batch_tree_and_solo_wide_safety() {
+    mg::register_family();
+    TempDir tmp("seppia_mg_sealed_contracts");
+    const auto full_dir = tmp.child("full_only");
+    const auto hybrid_dir = tmp.child("hybrid");
+    std::filesystem::create_directories(full_dir);
+    std::filesystem::create_directories(hybrid_dir);
+    build_tiny_muse_glimmer_dir(full_dir, true, true);
+    build_tiny_muse_glimmer_dir(hybrid_dir, false, true);
+
+    {
+        const auto det_full = models::detect_model(full_dir);
+        models::RuntimeConfig rcfg{};
+        rcfg.model_path = full_dir;
+        rcfg.model = det_full.config;
+        rcfg.facts = gpu::read(0);
+        rcfg.profile = gpu::pick(rcfg.facts, gpu::Preset::auto_pick);
+        rcfg.profile.precision.kv = kv::Format::seal4;
+        rcfg.max_ctx_tokens = 512;
+        rcfg.cap_ctx_tokens = 512;
+        rcfg.use_cuda_graphs = true;
+        rcfg.use_pruned_unembed = false;
+        mg::Runtime rt_full_seal(rcfg, edit::Plan{});
+        const models::BatchSpec bs = rt_full_seal.batch_spec();
+        SEPPIA_TEST_EQ(bs.branch_mode, models::BranchMode::checkpointed);
+        SEPPIA_TEST_CHECK(bs.checkpoint_slots > 0);
+        SEPPIA_TEST_CHECK(bs.supports_batch_trees);
+    }
+
+    const auto det = models::detect_model(hybrid_dir);
+    models::RuntimeConfig rcfg{};
+    rcfg.model_path = hybrid_dir;
+    rcfg.model = det.config;
+    rcfg.facts = gpu::read(0);
+    rcfg.profile = gpu::pick(rcfg.facts, gpu::Preset::auto_pick);
+    rcfg.profile.precision.kv = kv::Format::seal4;
+    rcfg.max_ctx_tokens = 640;
+    rcfg.cap_ctx_tokens = 640;
+    rcfg.use_cuda_graphs = true;
+    rcfg.use_pruned_unembed = true;
+
+    mg::Runtime rt(rcfg, edit::Plan{});
+    models::PoolConfig pcfg{};
+    pcfg.max_slots = 4;
+    pcfg.reserved_kv_pages = 80;
+    pcfg.initial_kv_pages = 80;
+    pcfg.checkpoint_slots = 2;
+    pcfg.max_spec_verify_rows = 32;
+    rt.init_batch_pool(pcfg);
+    SEPPIA_TEST_CHECK(rt.batch_spec().supports_batch_trees);
+    SEPPIA_TEST_EQ(rt.batch_spec().branch_mode, models::BranchMode::checkpointed);
+    SEPPIA_TEST_CHECK(rt.batch_spec().checkpoint_slots > 0);
+
+    std::vector<int32_t> pages0(36);
+    std::vector<int32_t> pages1(36);
+    for (int i = 0; i < 36; ++i) {
+        pages0[static_cast<std::size_t>(i)] = i;
+        pages1[static_cast<std::size_t>(i)] = 36 + i;
+    }
+    rt.set_slot_pages(0, pages0);
+    rt.set_slot_pages(1, pages1);
+
+    constexpr int k_prompt_len = 384;
+    std::vector<int32_t> prompt(k_prompt_len);
+    for (int i = 0; i < k_prompt_len; ++i) {
+        prompt[static_cast<std::size_t>(i)] = (i * 17 + 9) % rt.vocab_size();
+    }
+    models::PrefillRequest preq{};
+    preq.tokens = prompt;
+    preq.slot_id = 0;
+    preq.page_ids = pages0;
+    const auto pres = rt.prefill(preq);
+    SEPPIA_TEST_EQ(pres.processed_tokens, k_prompt_len);
+
+    std::vector<float> first_logits(static_cast<std::size_t>(rt.vocab_size()));
+    rt.copy_logits_to_host(pres.last_logits_dev, first_logits);
+    const int32_t anchor = argmax_host(first_logits);
+
+    const models::SlotRef slot0{0, models::SlotKind::active};
+    const models::SlotRef slot1{1, models::SlotKind::active};
+    const models::SlotRef ckpt0{0, models::SlotKind::checkpoint};
+    rt.copy_slot(ckpt0, slot0);
+    rt.copy_kv_pages(pages1, pages0);
+    rt.copy_slot(slot1, ckpt0);
+
+    models::SlotSampling greedy{};
+    greedy.params.temperature = 0.0f;
+    auto step_plain = [&](int slot_id, int32_t tok, int seq_pos) -> int32_t {
+        models::SlotInput si{};
+        si.slot_id = slot_id;
+        si.token_id = tok;
+        si.seq_tokens = seq_pos;
+        si.offset_rows = 0;
+        si.draft_tokens = 0;
+        models::BatchRequest breq{};
+        breq.bucket_slots = 1;
+        breq.active_slots = 1;
+        breq.total_rows = 1;
+        breq.slots = std::span<const models::SlotInput>(&si, 1);
+        breq.sampling = std::span<const models::SlotSampling>(&greedy, 1);
+        const auto res = rt.step_batch(breq);
+        SEPPIA_TEST_EQ(res.slot_accepted_tokens[0], 1);
+        return res.sampled_tokens[0];
+    };
+
+    constexpr int k_tail_steps = 20;
+    std::vector<int32_t> ref_tokens;
+    ref_tokens.reserve(3 + k_tail_steps);
+    int32_t cur_tok = anchor;
+    int cur_pos = k_prompt_len;
+    for (int step = 0; step < 3 + k_tail_steps; ++step) {
+        const int32_t nxt = step_plain(0, cur_tok, cur_pos);
+        ref_tokens.push_back(nxt);
+        cur_tok = nxt;
+        ++cur_pos;
+    }
+
+    kernels::TreeSpec ts{};
+    ts.num_nodes = 4;
+    ts.max_depth = 2;
+    ts.parent[0] = -1;
+    ts.parent[1] = 0;
+    ts.parent[2] = 0;
+    ts.parent[3] = 2;
+    ts.depth[0] = 0;
+    ts.depth[1] = 1;
+    ts.depth[2] = 1;
+    ts.depth[3] = 2;
+    ts.attn_mask[0] = 0b0001ULL;
+    ts.attn_mask[1] = 0b0011ULL;
+    ts.attn_mask[2] = 0b0101ULL;
+    ts.attn_mask[3] = 0b1101ULL;
+    ts.child_mask[0] = 0b0110ULL;
+    ts.child_mask[1] = 0ULL;
+    ts.child_mask[2] = 0b1000ULL;
+    ts.child_mask[3] = 0ULL;
+    ts.tokens[0] = anchor;
+    ts.tokens[1] = (ref_tokens[0] + 1) % rt.vocab_size();
+    ts.tokens[2] = ref_tokens[0];
+    ts.tokens[3] = ref_tokens[1];
+
+    models::SlotInput tree_si{};
+    tree_si.slot_id = 1;
+    tree_si.token_id = anchor;
+    tree_si.seq_tokens = k_prompt_len;
+    tree_si.offset_rows = 0;
+    tree_si.draft_tokens = 3;
+    models::BatchRequest tree_req{};
+    tree_req.bucket_slots = 1;
+    tree_req.verify_bucket_rows = 4;
+    tree_req.active_slots = 1;
+    tree_req.total_rows = 4;
+    tree_req.slots = std::span<const models::SlotInput>(&tree_si, 1);
+    tree_req.sampling = std::span<const models::SlotSampling>(&greedy, 1);
+    tree_req.slot_trees = std::span<const kernels::TreeSpec>(&ts, 1);
+    const auto tree_res = rt.step_batch(tree_req);
+    SEPPIA_TEST_EQ(tree_res.slot_accepted_tokens[0], 3);
+    SEPPIA_TEST_EQ(tree_res.slot_tree_commits[0].count, 3);
+    SEPPIA_TEST_EQ(tree_res.slot_tree_commits[0].path[0], 0);
+    SEPPIA_TEST_EQ(tree_res.slot_tree_commits[0].path[1], 2);
+    SEPPIA_TEST_EQ(tree_res.slot_tree_commits[0].path[2], 3);
+    SEPPIA_TEST_EQ(tree_res.sampled_tokens[0], ref_tokens[0]);
+    SEPPIA_TEST_EQ(tree_res.sampled_tokens[1], ref_tokens[1]);
+    SEPPIA_TEST_EQ(tree_res.sampled_tokens[2], ref_tokens[2]);
+
+    int32_t tree_cur = ref_tokens[2];
+    int tree_pos = k_prompt_len + 3;
+    for (int step = 0; step < k_tail_steps; ++step) {
+        const int32_t got = step_plain(1, tree_cur, tree_pos);
+        SEPPIA_TEST_EQ(got, ref_tokens[static_cast<std::size_t>(3 + step)]);
+        tree_cur = got;
+        ++tree_pos;
+    }
+
+    rt.reset_slot(0);
+    rt.set_slot_pages(0, pages0);
+    const auto pres_solo_ref = rt.prefill(preq);
+    std::vector<float> solo_logits(static_cast<std::size_t>(rt.vocab_size()));
+    rt.copy_logits_to_host(pres_solo_ref.last_logits_dev, solo_logits);
+    constexpr int k_solo_gen = 40;
+    std::vector<int32_t> solo_ref;
+    solo_ref.reserve(k_solo_gen);
+    int32_t solo_tok = argmax_host(solo_logits);
+    solo_ref.push_back(solo_tok);
+    for (int i = 1; i < k_solo_gen; ++i) {
+        const float* ldev = rt.decode_logits(solo_tok, k_prompt_len + i - 1);
+        rt.copy_logits_to_host(ldev, solo_logits);
+        solo_tok = argmax_host(solo_logits);
+        solo_ref.push_back(solo_tok);
+    }
+
+    rt.reset_slot(0);
+    rt.set_slot_pages(0, pages0);
+    const auto pres_solo_spec = rt.prefill(preq);
+    WideProbeDrafter drafter(rt.vocab_size());
+    Sampling spec_sampling{};
+    spec_sampling.temperature = 0.0f;
+    std::vector<int32_t> solo_spec;
+    solo_spec.reserve(k_solo_gen);
+    (void)rt.run_spec_decode(
+        pres_solo_spec.last_logits_dev, k_prompt_len, k_solo_gen, spec_sampling, {}, drafter,
+        [&](std::span<const int32_t> emitted) {
+            solo_spec.insert(solo_spec.end(), emitted.begin(), emitted.end());
+            return true;
+        },
+        {}, prompt);
+    SEPPIA_TEST_EQ(drafter.wide_probe_calls(), 0);
+    SEPPIA_TEST_EQ(drafter.wide_rounds(), 0);
+    SEPPIA_TEST_EQ(solo_spec.size(), solo_ref.size());
+    for (std::size_t i = 0; i < solo_ref.size(); ++i) {
+        SEPPIA_TEST_EQ(solo_spec[i], solo_ref[i]);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -428,5 +736,6 @@ int main() {
         test_step_graph_key_and_io();
         test_swa_lifecycle_and_graph_replay();
         test_checkpoint_reuse_prefill_parity_and_warm_graphs();
+        test_sealed_kv_batch_tree_and_solo_wide_safety();
     });
 }

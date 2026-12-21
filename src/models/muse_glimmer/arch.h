@@ -2,6 +2,7 @@
 
 #include "core/math.h"
 #include "kernels/attn/gqa_qsa.h"
+#include "models/common/batch.h"
 #include "seppia/engine.h"
 #include "seppia/kv.h"
 #include "seppia/model_config.h"
@@ -73,6 +74,20 @@ inline constexpr float k_vision_norm_eps = 1e-5f;
 inline constexpr std::size_t k_vision_dynamic_peak_bytes = std::size_t{294} << 20;
 
 inline constexpr bool k_final_norm_is_centered = false;
+inline constexpr int k_default_checkpoint_slots = 16;
+
+constexpr BranchMode batch_branch_mode(int num_swa, kv::Format kv_fmt) noexcept {
+    return (num_swa > 0 || kv::is_sealed(kv_fmt)) ? BranchMode::checkpointed
+                                                  : BranchMode::any_page;
+}
+
+constexpr int batch_checkpoint_slots(bool pool_initialized, int allocated_checkpoint_slots,
+                                     int num_swa, kv::Format kv_fmt) noexcept {
+    if (pool_initialized) return allocated_checkpoint_slots;
+    return batch_branch_mode(num_swa, kv_fmt) == BranchMode::checkpointed
+               ? k_default_checkpoint_slots
+               : 0;
+}
 
 constexpr bool is_default_sliding_layer(int layer_idx,
                                         int full_interval = k_default_full_attn_interval) noexcept {

@@ -528,6 +528,8 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                         kernels::attn::gqa_decode_paged_scratch_bytes(active_rows, gqa_shape);
                     auto ws = c.alloc_ws(ws_b);
                     if (!c.is_measuring()) {
+                        void* const seal_stash =
+                            kv::is_sealed(st.kv_fmt) ? st.seal_kv_stash[fi] : nullptr;
                         if (!direct_full_kv) {
                             kernels::attn::GqaPackKvSlots pk{};
                             pk.format = st.kv_fmt;
@@ -550,6 +552,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                             pk.k_win_base = st.kv_k_win[fi];
                             pk.v_win_base = st.kv_v_win[fi];
                             pk.win_slot_stride_bytes = st.win_slot_stride;
+                            pk.seal_kv_stash = seal_stash;
                             pk.shape = gqa_shape;
                             kernels::attn::gqa_pack_kv_slots(pk, c.stream);
                         }
@@ -572,6 +575,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                         dp.k_win_base = st.kv_k_win[fi];
                         dp.v_win_base = st.kv_v_win[fi];
                         dp.win_slot_stride_bytes = st.win_slot_stride;
+                        dp.seal_kv_stash = seal_stash;
                         dp.block_tables = block_table;
                         dp.max_pages_per_slot = max_pages;
                         dp.slots_dev = slots_dev;
@@ -1428,6 +1432,7 @@ void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     }
     if (has_pruned) {
         for (int wr : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32, 64, 128}) {
+            if (kv::is_sealed(state_->kv_fmt) && wr > k_max_decode_m) continue;
             if (!warm_solo(wr, StepHeadKind::pruned_argmax, StepKind::wide_verify, true, false,
                            rec_taps)) {
                 return;
