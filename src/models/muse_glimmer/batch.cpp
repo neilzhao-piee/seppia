@@ -357,12 +357,7 @@ BatchResult Runtime::step_batch(const BatchRequest& req) {
                     state_->pending_swa.batch_commits[static_cast<std::size_t>(i)] =
                         res.slot_tree_commits[static_cast<std::size_t>(i)];
                 } else {
-                    kernels::SlotTreeCommit lin{};
-                    lin.count = static_cast<int8_t>(std::clamp(acc, 0, kernels::k_max_tree_nodes));
-                    for (int j = 0; j < static_cast<int>(lin.count); ++j) {
-                        lin.path[j] = static_cast<int8_t>(j);
-                    }
-                    state_->pending_swa.batch_commits[static_cast<std::size_t>(i)] = lin;
+                    state_->pending_swa.batch_commits[static_cast<std::size_t>(i)] = {};
                 }
             } else {
                 state_->pending_swa.batch_slots[static_cast<std::size_t>(i)] = {};
