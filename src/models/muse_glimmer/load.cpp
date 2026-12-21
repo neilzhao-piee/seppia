@@ -11,6 +11,7 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
+#include "models/common/stage.h"
 #include "models/common/weight_layout.h"
 #include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/probe.h"
@@ -461,11 +462,11 @@ class Loader {
             if (do_s8tc) {
                 const std::size_t s8tc_b =
                     kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols);
-                auto* raw_stage = static_cast<std::byte*>(ensure_stage(raw_stage_, total_raw));
-                upload_parts_raw(names, part_rows, cols, fmt, raw_stage);
+                const std::vector<model::TensorUploadPart> parts =
+                    build_upload_parts(names, part_rows, cols, fmt);
                 void* dst = heap_.alloc(s8tc_b, k_align);
-                kernels::dense::repack_to_s8tc(raw_stage, fmt, total_rows, cols, dst, stream_);
-                cuda::sync_setup(stream_);
+                model::upload_repack_s8tc_chunked(parts, total_rows, cols, fmt, dst, uploader_,
+                                                  stream_);
                 weights::Dense out{};
                 out.data = dst;
                 out.rows = total_rows;
@@ -479,12 +480,12 @@ class Loader {
                 const std::size_t elems =
                     static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
                 const std::size_t n_blk = elems / 32u;
-                auto* raw_stage = static_cast<std::byte*>(ensure_stage(raw_stage_, total_raw));
-                upload_parts_raw(names, part_rows, cols, fmt, raw_stage);
+                const std::vector<model::TensorUploadPart> parts =
+                    build_upload_parts(names, part_rows, cols, fmt);
                 void* qs = heap_.alloc(elems, k_align);
                 void* ds = heap_.alloc(n_blk * sizeof(uint16_t), k_align);
-                kernels::dense::split_q8_0(raw_stage, n_blk, qs, ds, stream_);
-                cuda::sync_setup(stream_);
+                model::upload_split_q8_0_chunked(parts, total_rows, cols, qs, ds, uploader_,
+                                                 stream_);
                 weights::Dense out{};
                 out.data = qs;
                 out.scales = ds;
@@ -818,6 +819,21 @@ class Loader {
         if (!seen_dense_fmt_.has_value()) seen_dense_fmt_ = fmt;
     }
 
+    std::vector<model::TensorUploadPart> build_upload_parts(std::span<const std::string> names,
+                                                            std::span<const int> part_rows,
+                                                            int cols, weights::DenseFormat fmt) {
+        std::vector<model::TensorUploadPart> parts;
+        parts.reserve(names.size());
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const checkpoint::TensorInfo& ti = bundle_.require(names[i]);
+            const std::size_t expect = dense_data_bytes(fmt, part_rows[i], cols);
+            SEPPIA_CHECK(ti.bytes == expect,
+                         "muse_glimmer::load: byte size mismatch for " + names[i]);
+            parts.push_back(model::TensorUploadPart{&ti, part_rows[i]});
+        }
+        return parts;
+    }
+
     void upload_parts_raw(std::span<const std::string> names, std::span<const int> part_rows,
                           int cols, weights::DenseFormat fmt, std::byte* dst) {
         std::size_t off = 0;
@@ -882,26 +898,29 @@ class Loader {
     weights::Dense load_lora_folded_quant(std::span<const std::string> names,
                                           std::span<const int> part_rows, int total_rows, int cols,
                                           weights::DenseFormat fmt, std::string_view lora_key) {
-        const std::size_t raw_b = dense_data_bytes(fmt, total_rows, cols);
-        auto* raw_stage = static_cast<std::byte*>(ensure_stage(raw_stage_, raw_b));
-        upload_parts_raw(names, part_rows, cols, fmt, raw_stage);
         const std::size_t bf16_b =
             static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols) *
             sizeof(uint16_t);
         void* dst = heap_.alloc(bf16_b, k_align);
-        weights::Dense src{raw_stage, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
         if (fmt == weights::DenseFormat::q8_0) {
             const std::size_t elems =
                 static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
             const std::size_t n_blk = elems / 32u;
+            const std::vector<model::TensorUploadPart> parts =
+                build_upload_parts(names, part_rows, cols, fmt);
             cuda::DeviceBuffer split_buf(elems + n_blk * sizeof(uint16_t));
             auto* sp = static_cast<std::byte*>(split_buf.data());
-            kernels::dense::split_q8_0(raw_stage, n_blk, sp, sp + elems, stream_);
-            src = weights::Dense{sp, sp + elems, nullptr, nullptr, total_rows, cols, 0,
-                                 weights::DenseFormat::q8_0};
+            model::upload_split_q8_0_chunked(parts, total_rows, cols, sp, sp + elems, uploader_,
+                                             stream_);
+            weights::Dense src{sp, sp + elems, nullptr, nullptr, total_rows, cols, 0,
+                               weights::DenseFormat::q8_0};
             kernels::dense::dequant_rows(src, dst, stream_);
             cuda::sync_setup(stream_);
         } else {
+            const std::size_t raw_b = dense_data_bytes(fmt, total_rows, cols);
+            auto* raw_stage = static_cast<std::byte*>(ensure_stage(raw_stage_, raw_b));
+            upload_parts_raw(names, part_rows, cols, fmt, raw_stage);
+            weights::Dense src{raw_stage, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
             kernels::dense::dequant_rows(src, dst, stream_);
             cuda::sync_setup(stream_);
         }

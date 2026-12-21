@@ -144,17 +144,22 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
             c, h0_view, xn0_view);
     }
 
+    auto apply_nvfp4_step_mode = [&](weights::Dense& dw, int cur_rows,
+                                     int& chunk_rows) noexcept {
+        const bool use_a16 = cur_rows <= kernels::dense::k_mx_mma_max_m ||
+                             (!is_prefill && is_batched && cur_rows <= 64);
+        if (use_a16 && dw.format == weights::DenseFormat::nvfp4) {
+            dw.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            if (cur_rows > kernels::dense::k_mx_mma_max_m) {
+                chunk_rows = kernels::dense::k_mx_mma_max_m;
+            }
+        }
+    };
+
     auto make_step_linear = [&](const weights::Dense& w, int cur_rows) noexcept -> nn::Linear {
         weights::Dense dw = w;
         int chunk = 4096;
-        if (!is_prefill &&
-            (cur_rows <= kernels::dense::k_mx_mma_max_m || (is_batched && cur_rows <= 64)) &&
-            dw.format == weights::DenseFormat::nvfp4) {
-            dw.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-            if (cur_rows > kernels::dense::k_mx_mma_max_m) {
-                chunk = kernels::dense::k_mx_mma_max_m;
-            }
-        }
+        apply_nvfp4_step_mode(dw, cur_rows, chunk);
         return nn::Linear{dw, nullptr, &facts(), &paths(), chunk};
     };
 
@@ -728,21 +733,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
         nn::Tensor<__nv_bfloat16> xn_act{x_norm.data, active_rows, hidden};
         nn::Tensor<__nv_bfloat16> sub_act{sub_out.data, active_rows, hidden};
         nn::Mlp mlp_run = blk.mlp;
-        if (!is_prefill &&
-            (active_rows <= kernels::dense::k_mx_mma_max_m || (is_batched && active_rows <= 64))) {
-            if (mlp_run.fc1.w.format == weights::DenseFormat::nvfp4) {
-                mlp_run.fc1.w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-            }
-            if (mlp_run.up.w.format == weights::DenseFormat::nvfp4) {
-                mlp_run.up.w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-            }
-            if (mlp_run.fc2.w.format == weights::DenseFormat::nvfp4) {
-                mlp_run.fc2.w.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-            }
-            if (active_rows > kernels::dense::k_mx_mma_max_m) {
-                mlp_run.chunk_rows = kernels::dense::k_mx_mma_max_m;
-            }
-        }
+        apply_nvfp4_step_mode(mlp_run.fc1.w, active_rows, mlp_run.chunk_rows);
+        apply_nvfp4_step_mode(mlp_run.up.w, active_rows, mlp_run.chunk_rows);
+        apply_nvfp4_step_mode(mlp_run.fc2.w, active_rows, mlp_run.chunk_rows);
 
         if (use_fused_sandwich) {
             if (!c.is_measuring()) {
@@ -1221,9 +1214,7 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
             if (weights_->embed_on_host) {
                 emb.forward_host(ec, chunk_toks, dst_emb);
             } else {
-                CUDA_CHECK(cudaMemcpyAsync(state_->prefill_tok_dev, chunk_toks.data(),
-                                           static_cast<std::size_t>(len) * sizeof(int32_t),
-                                           cudaMemcpyHostToDevice, s));
+                upload_i32_pinned(state_->prefill_tok_dev, chunk_toks, s);
                 emb.forward(ec, state_->prefill_tok_dev, len, dst_emb);
             }
             nn::RmsNorm<__nv_bfloat16, float>{nullptr, weights_->arch.rms_norm_eps}.forward(
@@ -1257,9 +1248,7 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
                              nn::Tensor<__nv_bfloat16>{state_->prefill_emb_dev, len, model_.hidden});
             emb_override = state_->prefill_emb_dev;
         } else {
-            CUDA_CHECK(cudaMemcpyAsync(state_->prefill_tok_dev, chunk_toks.data(),
-                                       static_cast<std::size_t>(len) * sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, s));
+            upload_i32_pinned(state_->prefill_tok_dev, chunk_toks, s);
         }
 
         const bool chunk_needs_taps = want_taps && (c1 > tail_begin);
@@ -1438,7 +1427,7 @@ void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         }
     }
     if (has_pruned) {
-        for (int wr : {8, 12, 16, 24, 32, 48, 64, 96, 128}) {
+        for (int wr : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32, 64, 128}) {
             if (!warm_solo(wr, StepHeadKind::pruned_argmax, StepKind::wide_verify, true, false,
                            rec_taps)) {
                 return;

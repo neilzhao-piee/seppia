@@ -300,6 +300,126 @@ void test_swa_lifecycle_and_graph_replay() {
     SEPPIA_TEST_EQ(free0, free1);
 }
 
+void test_checkpoint_reuse_prefill_parity_and_warm_graphs() {
+    mg::register_family();
+    TempDir tmp("seppia_mg_ckpt_parity");
+    build_tiny_muse_glimmer_dir(tmp.path());
+
+    const auto detected = models::detect_model(tmp.path());
+    SEPPIA_TEST_CHECK(detected.family == models::ArchFamily::muse_glimmer);
+
+    models::RuntimeConfig rcfg{};
+    rcfg.model_path = tmp.path();
+    rcfg.model = detected.config;
+    rcfg.facts = gpu::read(0);
+    rcfg.profile = gpu::pick(rcfg.facts, gpu::Preset::auto_pick);
+    rcfg.profile.precision.kv = rcfg.facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
+    rcfg.max_ctx_tokens = 256;
+    rcfg.cap_ctx_tokens = 256;
+    rcfg.use_cuda_graphs = true;
+    rcfg.use_pruned_unembed = false;
+
+    mg::Runtime rt(rcfg, edit::Plan{});
+    models::PoolConfig pcfg{};
+    pcfg.max_slots = 4;
+    pcfg.reserved_kv_pages = 32;
+    pcfg.initial_kv_pages = 16;
+    pcfg.checkpoint_slots = 2;
+    pcfg.max_spec_verify_rows = 16;
+    rt.init_batch_pool(pcfg);
+
+    const std::vector<int32_t> pages0 = {0, 1, 2, 3};
+    const std::vector<int32_t> pages1 = {4, 5, 6, 7};
+    const std::vector<int32_t> pages2 = {8, 9, 10, 11};
+    const models::SlotRef slot0{0, models::SlotKind::active};
+    const models::SlotRef slot1{1, models::SlotKind::active};
+    const models::SlotRef ckpt0{0, models::SlotKind::checkpoint};
+
+    constexpr int k_total = 41;
+    constexpr int k_split = 32;
+    std::vector<int32_t> prompt(k_total);
+    for (int i = 0; i < k_total; ++i) prompt[static_cast<std::size_t>(i)] = (i * 11 + 5) % 256;
+    const std::span<const int32_t> p_full(prompt);
+    const std::span<const int32_t> p_head(prompt.data(), k_split);
+    const std::span<const int32_t> p_tail(prompt.data() + k_split, k_total - k_split);
+    const int vocab = rt.vocab_size();
+
+    rt.reset_slot(0);
+    rt.set_slot_pages(0, pages2);
+    models::PrefillRequest req_full{};
+    req_full.tokens = p_full;
+    req_full.slot_id = 0;
+    req_full.page_ids = pages2;
+    const auto res_full = rt.prefill(req_full);
+    std::vector<float> l_unbroken(static_cast<std::size_t>(vocab));
+    rt.copy_logits_to_host(res_full.last_logits_dev, l_unbroken);
+
+    rt.reset_slot(0);
+    rt.set_slot_pages(0, pages0);
+    models::PrefillRequest req_head{};
+    req_head.tokens = p_head;
+    req_head.slot_id = 0;
+    req_head.page_ids = pages0;
+    req_head.wants_logits = false;
+    (void)rt.prefill(req_head);
+    rt.copy_slot(ckpt0, slot0);
+
+    models::PrefillRequest req_tail{};
+    req_tail.tokens = p_tail;
+    req_tail.start_pos = k_split;
+    req_tail.slot_id = 0;
+    req_tail.page_ids = pages0;
+    const auto res_direct_tail = rt.prefill(req_tail);
+    std::vector<float> l_direct_split(static_cast<std::size_t>(vocab));
+    rt.copy_logits_to_host(res_direct_tail.last_logits_dev, l_direct_split);
+
+    rt.reset_slot(0);
+    rt.copy_slot(slot0, ckpt0);
+    rt.set_slot_pages(0, pages0);
+    const auto res_restore_s0 = rt.prefill(req_tail);
+    std::vector<float> l_restore_s0(static_cast<std::size_t>(vocab));
+    rt.copy_logits_to_host(res_restore_s0.last_logits_dev, l_restore_s0);
+
+    rt.reset_slot(1);
+    rt.copy_kv_pages(std::span<const int32_t>(pages1.data(), 2),
+                     std::span<const int32_t>(pages0.data(), 2));
+    rt.copy_slot(slot1, ckpt0);
+    models::PrefillRequest req_tail_s1{};
+    req_tail_s1.tokens = p_tail;
+    req_tail_s1.start_pos = k_split;
+    req_tail_s1.slot_id = 1;
+    req_tail_s1.page_ids = pages1;
+    const auto res_restore_s1 = rt.prefill(req_tail_s1);
+    std::vector<float> l_restore_s1(static_cast<std::size_t>(vocab));
+    rt.copy_logits_to_host(res_restore_s1.last_logits_dev, l_restore_s1);
+
+    float max_restore_s0 = 0.0f;
+    float max_restore_s1 = 0.0f;
+    float max_unbroken_vs_split = 0.0f;
+    int arg_unbroken = 0;
+    int arg_split = 0;
+    for (int i = 0; i < vocab; ++i) {
+        const auto ui = static_cast<std::size_t>(i);
+        SEPPIA_TEST_CHECK(std::isfinite(l_unbroken[ui]) && std::isfinite(l_direct_split[ui]) &&
+                          std::isfinite(l_restore_s0[ui]) && std::isfinite(l_restore_s1[ui]));
+        max_restore_s0 = std::max(max_restore_s0, std::abs(l_direct_split[ui] - l_restore_s0[ui]));
+        max_restore_s1 = std::max(max_restore_s1, std::abs(l_direct_split[ui] - l_restore_s1[ui]));
+        max_unbroken_vs_split =
+            std::max(max_unbroken_vs_split, std::abs(l_unbroken[ui] - l_direct_split[ui]));
+        if (l_unbroken[ui] > l_unbroken[static_cast<std::size_t>(arg_unbroken)]) arg_unbroken = i;
+        if (l_direct_split[ui] > l_direct_split[static_cast<std::size_t>(arg_split)]) arg_split = i;
+    }
+    SEPPIA_TEST_CHECK(max_restore_s0 == 0.0f);
+    SEPPIA_TEST_CHECK(max_restore_s1 == 0.0f);
+    SEPPIA_TEST_CHECK(max_unbroken_vs_split < 1e-2f);
+    SEPPIA_TEST_EQ(arg_unbroken, arg_split);
+
+    const std::array<int, 2> slot_buckets{1, 2};
+    const std::array<int, 2> verify_buckets{8, 16};
+    rt.warm_batch_graphs(slot_buckets, verify_buckets);
+    SEPPIA_TEST_CHECK(rt.step_graph_cache_size() > 0);
+}
+
 }  // namespace
 
 int main() {
@@ -307,5 +427,6 @@ int main() {
     return seppia::test::run("muse_glimmer_step_graph_and_swa_lifecycle", [] {
         test_step_graph_key_and_io();
         test_swa_lifecycle_and_graph_replay();
+        test_checkpoint_reuse_prefill_parity_and_warm_graphs();
     });
 }

@@ -49,6 +49,7 @@ inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_max_decode_m = 16;
 inline constexpr int k_max_step_rows = 128;
 inline constexpr int k_step_graph_cache_cap = 128;
+inline constexpr int k_pinned_h2d_i32_ring_cap = 16384;
 
 constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
     if (rows <= 1) return 1;
@@ -327,6 +328,12 @@ struct State {
     kernels::TreeCommit* host_tree_commit_pinned = nullptr;
     int32_t* host_tree_emitted_pinned = nullptr;
     kernels::TreeSpec* host_batch_slot_trees_pinned = nullptr;
+    kernels::TreeCommit* host_swa_flush_commit_pinned = nullptr;
+    kernels::SlotInput* host_swa_flush_slots_pinned = nullptr;
+    int32_t* host_swa_flush_accepted_pinned = nullptr;
+    kernels::SlotTreeCommit* host_swa_flush_commits_pinned = nullptr;
+    int32_t* host_h2d_i32_ring_pinned = nullptr;
+    int host_h2d_i32_ring_pos = 0;
     uint32_t* host_bitmask_pinned = nullptr;
 
     cuda::Arena taps_arena;
@@ -460,6 +467,7 @@ class Runtime final : public ModelRuntime {
 
     void run_or_replay_step(const StepGraphKey& key, const std::function<void(nn::Ctx&)>& emit);
     void stage_step_in(Stream s);
+    void upload_i32_pinned(int32_t* dst_dev, std::span<const int32_t> src_host, Stream s);
 
   private:
     std::unique_ptr<Weights> load_weights_impl();

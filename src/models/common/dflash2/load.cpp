@@ -743,9 +743,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     constexpr std::size_t k_bf16_cb_headroom_bytes = std::size_t{512} << 20;
     const bool keep_bf16_codebooks =
         native_nvfp4_heavy && weight_format_ != weights::DenseFormat::int4 &&
-        (avail_vram_bytes == 0 ||
-         avail_vram_bytes >= settings.vram_reserve_bytes + dflash_base_bytes +
-                                 bf16_cb_layout.total_bytes + k_bf16_cb_headroom_bytes);
+        free_above_floor >=
+            dflash_base_bytes + bf16_cb_layout.total_bytes + k_bf16_cb_headroom_bytes;
     const weights::DenseFormat codebook_fmt =
         keep_bf16_codebooks
             ? weights::DenseFormat::bf16

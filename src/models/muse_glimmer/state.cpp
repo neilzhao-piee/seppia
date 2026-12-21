@@ -106,13 +106,38 @@ std::vector<cuda::DeviceSegment> build_pack_segments(const State& st, const Arch
 
 }  // namespace
 
+void Runtime::upload_i32_pinned(int32_t* dst_dev, std::span<const int32_t> src_host, Stream s) {
+    if (src_host.empty()) return;
+    State& st = *state_;
+    SEPPIA_CHECK(dst_dev != nullptr && st.host_h2d_i32_ring_pinned != nullptr,
+                 "muse_glimmer::upload_i32_pinned: uninitialized staging buffer");
+    std::size_t off = 0;
+    const std::size_t total = src_host.size();
+    while (off < total) {
+        const int take = static_cast<int>(
+            std::min<std::size_t>(total - off, static_cast<std::size_t>(k_pinned_h2d_i32_ring_cap)));
+        if (st.host_h2d_i32_ring_pos + take > k_pinned_h2d_i32_ring_cap) {
+            cuda::sync_download(s);
+            st.host_h2d_i32_ring_pos = 0;
+        }
+        int32_t* const stage = st.host_h2d_i32_ring_pinned + st.host_h2d_i32_ring_pos;
+        std::copy_n(src_host.data() + off, static_cast<std::size_t>(take), stage);
+        CUDA_CHECK(cudaMemcpyAsync(dst_dev + off, stage,
+                                   static_cast<std::size_t>(take) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, s));
+        st.host_h2d_i32_ring_pos += take;
+        off += static_cast<std::size_t>(take);
+    }
+}
+
 void Runtime::flush_pending_swa_if_needed(Stream s) {
     State& st = *state_;
     if (!st.pending_swa.solo_active && !st.pending_swa.batch_active) return;
     const ArchParams& arch = weights_->arch;
     if (st.pending_swa.solo_active) {
         if (st.pending_swa.solo_commit.count > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_commit, &st.pending_swa.solo_commit,
+            *st.host_swa_flush_commit_pinned = st.pending_swa.solo_commit;
+            CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_commit, st.host_swa_flush_commit_pinned,
                                        sizeof(kernels::TreeCommit), cudaMemcpyHostToDevice, s));
             kernels_mg::swa_ring_commit_layers(
                 st.dev_swa_descs, st.num_swa, st.pending_swa.solo_pos0, nullptr,
@@ -128,13 +153,19 @@ void Runtime::flush_pending_swa_if_needed(Stream s) {
     }
     if (st.pending_swa.batch_active) {
         const int bs = st.pending_swa.batch_bucket_slots;
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_slots, st.pending_swa.batch_slots.data(),
+        std::copy_n(st.pending_swa.batch_slots.data(), static_cast<std::size_t>(bs),
+                    st.host_swa_flush_slots_pinned);
+        std::copy_n(st.pending_swa.batch_accepted.data(), static_cast<std::size_t>(bs),
+                    st.host_swa_flush_accepted_pinned);
+        std::copy_n(st.pending_swa.batch_commits.data(), static_cast<std::size_t>(bs),
+                    st.host_swa_flush_commits_pinned);
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_slots, st.host_swa_flush_slots_pinned,
                                    static_cast<std::size_t>(bs) * sizeof(kernels::SlotInput),
                                    cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_accepted, st.pending_swa.batch_accepted.data(),
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_accepted, st.host_swa_flush_accepted_pinned,
                                    static_cast<std::size_t>(bs) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_commits, st.pending_swa.batch_commits.data(),
+        CUDA_CHECK(cudaMemcpyAsync(st.dev_swa_flush_commits, st.host_swa_flush_commits_pinned,
                                    static_cast<std::size_t>(bs) * sizeof(kernels::SlotTreeCommit),
                                    cudaMemcpyHostToDevice, s));
         kernels_mg::swa_ring_commit_slots_layers(
@@ -441,6 +472,11 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             math::align_up(sizeof(kernels::TreeCommit), k_align) +
             math::align_up(sizeof(int32_t) * kernels::k_max_commit_tokens, k_align) +
             math::align_up(sizeof(kernels::TreeSpec) * kernels::k_max_batch_tree_slots, k_align) +
+            math::align_up(sizeof(kernels::TreeCommit), k_align) +
+            math::align_up(sizeof(kernels::SlotInput) * k_max_active_slots, k_align) +
+            math::align_up(sizeof(int32_t) * k_max_active_slots, k_align) +
+            math::align_up(sizeof(kernels::SlotTreeCommit) * k_max_active_slots, k_align) +
+            math::align_up(sizeof(int32_t) * k_pinned_h2d_i32_ring_cap, k_align) +
             math::align_up(static_cast<std::size_t>(k_max_decode_m) *
                                static_cast<std::size_t>(st.bitmask_stride_words) *
                                sizeof(uint32_t),
@@ -463,6 +499,17 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         hp += math::align_up(sizeof(int32_t) * kernels::k_max_commit_tokens, k_align);
         st.host_batch_slot_trees_pinned = reinterpret_cast<kernels::TreeSpec*>(hp);
         hp += math::align_up(sizeof(kernels::TreeSpec) * kernels::k_max_batch_tree_slots, k_align);
+        st.host_swa_flush_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp);
+        hp += math::align_up(sizeof(kernels::TreeCommit), k_align);
+        st.host_swa_flush_slots_pinned = reinterpret_cast<kernels::SlotInput*>(hp);
+        hp += math::align_up(sizeof(kernels::SlotInput) * k_max_active_slots, k_align);
+        st.host_swa_flush_accepted_pinned = reinterpret_cast<int32_t*>(hp);
+        hp += math::align_up(sizeof(int32_t) * k_max_active_slots, k_align);
+        st.host_swa_flush_commits_pinned = reinterpret_cast<kernels::SlotTreeCommit*>(hp);
+        hp += math::align_up(sizeof(kernels::SlotTreeCommit) * k_max_active_slots, k_align);
+        st.host_h2d_i32_ring_pinned = reinterpret_cast<int32_t*>(hp);
+        st.host_h2d_i32_ring_pos = 0;
+        hp += math::align_up(sizeof(int32_t) * k_pinned_h2d_i32_ring_cap, k_align);
         st.host_bitmask_pinned = reinterpret_cast<uint32_t*>(hp);
         hp += math::align_up(static_cast<std::size_t>(k_max_decode_m) *
                                  static_cast<std::size_t>(st.bitmask_stride_words) *
@@ -756,8 +803,7 @@ void Runtime::set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids)
     if (!page_ids.empty()) {
         int32_t* dst =
             st.dev_block_tables + static_cast<int64_t>(slot_id) * st.max_pages_per_slot;
-        CUDA_CHECK(cudaMemcpyAsync(dst, page_ids.data(), page_ids.size() * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, stream_.get()));
+        upload_i32_pinned(dst, page_ids, stream_.get());
     }
 }
 
