@@ -283,7 +283,6 @@ struct State {
     cuda::Arena slot_meta_arena;
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_batch_tokens = nullptr;
-    kernels::SlotInput* dev_batch_slots = nullptr;
     kernels::TreeSpec* dev_batch_slot_trees = nullptr;
     float* dev_batch_logits = nullptr;
     int batch_logits_rows = 0;
@@ -340,7 +339,6 @@ struct State {
 
     cuda::Arena taps_arena;
     __nv_bfloat16* dev_taps = nullptr;
-    __nv_bfloat16* dev_taps_compact = nullptr;
     int dev_taps_max_rows = 0;
     int dev_taps_num_taps = 0;
     cuda::Arena prefill_taps_arena;
@@ -465,7 +463,7 @@ class Runtime final : public ModelRuntime {
                       int max_pages, float* logits_out, __nv_bfloat16* y_final_out, int slot_id = 0,
                       __nv_bfloat16* taps_out = nullptr,
                       const kernels::TreeSpec* tree_spec_dev = nullptr,
-                      bool embed_already_normed = false);
+                      bool embed_already_normed = false) const;
 
     void run_or_replay_step(const StepGraphKey& key, const std::function<void(nn::Ctx&)>& emit);
     void stage_step_in(Stream s);
@@ -475,14 +473,14 @@ class Runtime final : public ModelRuntime {
     std::unique_ptr<Weights> load_weights_impl();
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
                              int initial_kv_pages, int checkpoint_slots, int max_verify_rows = 0);
-    void ensure_mapped_ctx(int needed_tokens, Stream s);
+    void ensure_mapped_ctx(int needed_tokens);
     int prefill_chunk_cap(bool for_init = false) const noexcept;
     std::size_t measure_prefill_scratch_bytes(int target) const;
     void ensure_prefill_scratch(int chunk_tokens);
     void measure_and_alloc_decode_scratch();
     void embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,
                               std::span<const int32_t> host_tokens, int rows,
-                              nn::Tensor<__nv_bfloat16> out);
+                              nn::Tensor<__nv_bfloat16> out) const;
     void ensure_taps_buffers();
     void ensure_prefill_taps_cap(int rows);
 

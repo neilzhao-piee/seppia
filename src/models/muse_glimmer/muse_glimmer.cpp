@@ -150,7 +150,6 @@ void Runtime::bind_drafter(draft::Drafter* drafter) {
     if (drafter_ == nullptr) {
         state_->taps_arena = cuda::Arena{};
         state_->dev_taps = nullptr;
-        state_->dev_taps_compact = nullptr;
         state_->dev_taps_max_rows = 0;
         state_->dev_taps_num_taps = 0;
         state_->prefill_taps_arena = cuda::Arena{};

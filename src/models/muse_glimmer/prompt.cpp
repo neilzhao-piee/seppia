@@ -2,11 +2,6 @@
 
 namespace seppia::models::muse_glimmer {
 
-const PromptMetadata& prompt_metadata() noexcept {
-    static constexpr PromptMetadata k_meta{};
-    return k_meta;
-}
-
 const text::ChatDialect& chat_dialect() noexcept {
     static constexpr text::ChatDialect k_dialect{
         .name = "muse_glimmer",
@@ -63,30 +58,6 @@ const text::ChatDialect& chat_dialect() noexcept {
         .image_end = "<|image_end|>",
     };
     return k_dialect;
-}
-
-std::optional<int> reasoning_strength_for(std::string_view effort) noexcept {
-    if (effort.empty() || effort == "xhigh") return 512;
-    if (effort == "low") return 8;
-    if (effort == "medium") return 32;
-    if (effort == "high") return 256;
-    return std::nullopt;
-}
-
-bool has_leading_bos_token(std::string_view rendered_prompt) noexcept {
-    return rendered_prompt.starts_with(k_bos_token);
-}
-
-std::vector<int32_t> guard_double_bos(std::span<const int32_t> token_ids, int32_t bos_id) {
-    if (token_ids.size() >= 2 && token_ids[0] == bos_id && token_ids[1] == bos_id) {
-        std::size_t start = 1;
-        while (start + 1 < token_ids.size() && token_ids[start + 1] == bos_id) {
-            ++start;
-        }
-        return std::vector<int32_t>(token_ids.begin() + static_cast<std::ptrdiff_t>(start),
-                                    token_ids.end());
-    }
-    return std::vector<int32_t>(token_ids.begin(), token_ids.end());
 }
 
 }  // namespace seppia::models::muse_glimmer

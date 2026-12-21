@@ -388,8 +388,6 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
             mb, static_cast<std::size_t>(st.max_slots) *
                     static_cast<std::size_t>(st.max_pages_per_slot) * sizeof(int32_t));
         const std::size_t btok_off = model::bump_offset(mb, k_max_step_rows * sizeof(int32_t));
-        const std::size_t bsl_off =
-            model::bump_offset(mb, k_max_active_slots * sizeof(kernels::SlotInput));
         const std::size_t btree_off =
             model::bump_offset(mb, kernels::k_max_batch_tree_slots * sizeof(kernels::TreeSpec));
         const int bl_rows =
@@ -406,7 +404,6 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         auto* base = static_cast<std::byte*>(st.slot_meta_arena.data());
         st.dev_block_tables = reinterpret_cast<int32_t*>(base + bt_off);
         st.dev_batch_tokens = reinterpret_cast<int32_t*>(base + btok_off);
-        st.dev_batch_slots = reinterpret_cast<kernels::SlotInput*>(base + bsl_off);
         st.dev_batch_slot_trees = reinterpret_cast<kernels::TreeSpec*>(base + btree_off);
         st.dev_batch_logits = reinterpret_cast<float*>(base + blog_off);
         st.batch_logits_rows = bl_rows;
@@ -483,57 +480,49 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
 
         st.step_io.allocate(false);
 
-        const std::size_t pinned_bytes =
-            math::align_up(sizeof(int32_t) * k_max_step_rows, k_align) +
-            math::align_up(sizeof(int32_t) * k_max_step_rows, k_align) +
-            math::align_up(sizeof(kernels::head::AcceptResult), k_align) +
-            math::align_up(sizeof(kernels::TreeCommit), k_align) +
-            math::align_up(sizeof(int32_t) * kernels::k_max_commit_tokens, k_align) +
-            math::align_up(sizeof(kernels::TreeSpec) * kernels::k_max_batch_tree_slots, k_align) +
-            math::align_up(sizeof(kernels::TreeCommit), k_align) +
-            math::align_up(sizeof(kernels::SlotInput) * k_max_active_slots, k_align) +
-            math::align_up(sizeof(int32_t) * k_max_active_slots, k_align) +
-            math::align_up(sizeof(kernels::SlotTreeCommit) * k_max_active_slots, k_align) +
-            math::align_up(sizeof(int32_t) * k_pinned_h2d_i32_ring_cap, k_align) +
-            math::align_up(static_cast<std::size_t>(k_max_decode_m) *
-                               static_cast<std::size_t>(st.bitmask_stride_words) *
-                               sizeof(uint32_t),
-                           k_align) +
-            models::penalty_host_bytes();
-        auto pinned_opt = cuda::try_pin(pinned_bytes);
+        Bump pb;
+        const std::size_t out_tok_off = model::bump_offset(pb, sizeof(int32_t) * k_max_step_rows);
+        const std::size_t batch_tok_off = model::bump_offset(pb, sizeof(int32_t) * k_max_step_rows);
+        const std::size_t h_acc_off = model::bump_offset(pb, sizeof(kernels::head::AcceptResult));
+        const std::size_t h_tcom_off = model::bump_offset(pb, sizeof(kernels::TreeCommit));
+        const std::size_t h_temit_off =
+            model::bump_offset(pb, sizeof(int32_t) * kernels::k_max_commit_tokens);
+        const std::size_t h_btrees_off =
+            model::bump_offset(pb, sizeof(kernels::TreeSpec) * kernels::k_max_batch_tree_slots);
+        const std::size_t h_swa_com_off = model::bump_offset(pb, sizeof(kernels::TreeCommit));
+        const std::size_t h_swa_sl_off =
+            model::bump_offset(pb, sizeof(kernels::SlotInput) * k_max_active_slots);
+        const std::size_t h_swa_acc_off =
+            model::bump_offset(pb, sizeof(int32_t) * k_max_active_slots);
+        const std::size_t h_swa_cms_off =
+            model::bump_offset(pb, sizeof(kernels::SlotTreeCommit) * k_max_active_slots);
+        const std::size_t h_ring_off =
+            model::bump_offset(pb, sizeof(int32_t) * k_pinned_h2d_i32_ring_cap);
+        const std::size_t h_bm_off =
+            model::bump_offset(pb, static_cast<std::size_t>(k_max_decode_m) *
+                                       static_cast<std::size_t>(st.bitmask_stride_words) *
+                                       sizeof(uint32_t));
+        const std::size_t h_pen_off = model::bump_offset(pb, models::penalty_host_bytes());
+        auto pinned_opt = cuda::try_pin(pb.offset);
         SEPPIA_CHECK(pinned_opt.has_value(),
                      "muse_glimmer::allocate_state_core: failed to pin host IO buffer");
         st.io_pinned = std::move(*pinned_opt);
         auto* hp = static_cast<std::byte*>(st.io_pinned.data());
-        st.host_out_token_pinned = reinterpret_cast<int32_t*>(hp);
-        hp += math::align_up(sizeof(int32_t) * k_max_step_rows, k_align);
-        st.host_batch_tokens_pinned = reinterpret_cast<int32_t*>(hp);
-        hp += math::align_up(sizeof(int32_t) * k_max_step_rows, k_align);
-        st.host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(hp);
-        hp += math::align_up(sizeof(kernels::head::AcceptResult), k_align);
-        st.host_tree_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp);
-        hp += math::align_up(sizeof(kernels::TreeCommit), k_align);
-        st.host_tree_emitted_pinned = reinterpret_cast<int32_t*>(hp);
-        hp += math::align_up(sizeof(int32_t) * kernels::k_max_commit_tokens, k_align);
-        st.host_batch_slot_trees_pinned = reinterpret_cast<kernels::TreeSpec*>(hp);
-        hp += math::align_up(sizeof(kernels::TreeSpec) * kernels::k_max_batch_tree_slots, k_align);
-        st.host_swa_flush_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp);
-        hp += math::align_up(sizeof(kernels::TreeCommit), k_align);
-        st.host_swa_flush_slots_pinned = reinterpret_cast<kernels::SlotInput*>(hp);
-        hp += math::align_up(sizeof(kernels::SlotInput) * k_max_active_slots, k_align);
-        st.host_swa_flush_accepted_pinned = reinterpret_cast<int32_t*>(hp);
-        hp += math::align_up(sizeof(int32_t) * k_max_active_slots, k_align);
-        st.host_swa_flush_commits_pinned = reinterpret_cast<kernels::SlotTreeCommit*>(hp);
-        hp += math::align_up(sizeof(kernels::SlotTreeCommit) * k_max_active_slots, k_align);
-        st.host_h2d_i32_ring_pinned = reinterpret_cast<int32_t*>(hp);
+        st.host_out_token_pinned = reinterpret_cast<int32_t*>(hp + out_tok_off);
+        st.host_batch_tokens_pinned = reinterpret_cast<int32_t*>(hp + batch_tok_off);
+        st.host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(hp + h_acc_off);
+        st.host_tree_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp + h_tcom_off);
+        st.host_tree_emitted_pinned = reinterpret_cast<int32_t*>(hp + h_temit_off);
+        st.host_batch_slot_trees_pinned = reinterpret_cast<kernels::TreeSpec*>(hp + h_btrees_off);
+        st.host_swa_flush_commit_pinned = reinterpret_cast<kernels::TreeCommit*>(hp + h_swa_com_off);
+        st.host_swa_flush_slots_pinned = reinterpret_cast<kernels::SlotInput*>(hp + h_swa_sl_off);
+        st.host_swa_flush_accepted_pinned = reinterpret_cast<int32_t*>(hp + h_swa_acc_off);
+        st.host_swa_flush_commits_pinned =
+            reinterpret_cast<kernels::SlotTreeCommit*>(hp + h_swa_cms_off);
+        st.host_h2d_i32_ring_pinned = reinterpret_cast<int32_t*>(hp + h_ring_off);
         st.host_h2d_i32_ring_pos = 0;
-        hp += math::align_up(sizeof(int32_t) * k_pinned_h2d_i32_ring_cap, k_align);
-        st.host_bitmask_pinned = reinterpret_cast<uint32_t*>(hp);
-        hp += math::align_up(static_cast<std::size_t>(k_max_decode_m) *
-                                 static_cast<std::size_t>(st.bitmask_stride_words) *
-                                 sizeof(uint32_t),
-                             k_align);
-        models::bind_penalty_host(hp, st.penalty_buf);
+        st.host_bitmask_pinned = reinterpret_cast<uint32_t*>(hp + h_bm_off);
+        models::bind_penalty_host(hp + h_pen_off, st.penalty_buf);
     }
 
     st.batch_sampler.init(model_.vocab_size, st.max_slots, st.batch_logits_rows, 0.0f,
@@ -550,14 +539,13 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
     measure_and_alloc_decode_scratch();
 }
 
-void Runtime::ensure_mapped_ctx(int needed_tokens, Stream s) {
+void Runtime::ensure_mapped_ctx(int needed_tokens) {
     State& st = *state_;
     if (needed_tokens <= st.mapped_ctx) return;
     SEPPIA_CHECK(needed_tokens <= st.max_ctx, "muse_glimmer: sequence exceeds max_ctx_tokens");
     const int pt = kernels::attn::k_kv_page_tokens;
     const int target_pages = std::min(st.max_kv_pages, math::ceil_div(needed_tokens, pt));
     (void)grow_kv_pages(target_pages);
-    (void)s;
 }
 
 BatchSpec Runtime::batch_spec() const noexcept {
@@ -634,13 +622,9 @@ void Runtime::ensure_taps_buffers() {
                                   static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
     const std::size_t taps_b =
         math::align_up(static_cast<std::size_t>(need_rows) * row_bytes, k_align);
-    const std::size_t comp_b =
-        math::align_up(static_cast<std::size_t>(k_max_decode_m) * row_bytes, k_align);
-    state_->taps_arena = cuda::Arena(taps_b + comp_b);
-    CUDA_CHECK(cudaMemsetAsync(state_->taps_arena.data(), 0, taps_b + comp_b, stream_.get()));
-    auto* base = static_cast<std::byte*>(state_->taps_arena.data());
-    state_->dev_taps = reinterpret_cast<__nv_bfloat16*>(base);
-    state_->dev_taps_compact = reinterpret_cast<__nv_bfloat16*>(base + taps_b);
+    state_->taps_arena = cuda::Arena(taps_b);
+    CUDA_CHECK(cudaMemsetAsync(state_->taps_arena.data(), 0, taps_b, stream_.get()));
+    state_->dev_taps = static_cast<__nv_bfloat16*>(state_->taps_arena.data());
     state_->dev_taps_max_rows = need_rows;
     state_->dev_taps_num_taps = num_taps_;
 }

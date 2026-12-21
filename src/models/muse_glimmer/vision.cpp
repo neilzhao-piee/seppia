@@ -5,6 +5,7 @@
 #include "core/checkpoint.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "kernels/norm/norm.h"
 #include "models/common/weight_layout.h"
@@ -483,7 +484,7 @@ std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         if (ec) break;
         if (!entry.is_regular_file(ec) || ec) continue;
-        const std::string fname = entry.path().filename().string();
+        const std::string fname = os::path_utf8(entry.path().filename());
         if (fname.find("mmproj") != std::string::npos && entry.path().extension() == ".gguf") {
             if (has_vision_weights(entry.path())) return entry.path();
         }

@@ -501,22 +501,15 @@ void test_jinja_sameas_and_unique() {
 void test_verbatim_chat_template_and_prompt_metadata() {
     using Json = nlohmann::ordered_json;
 
-    const mg::PromptMetadata& meta = mg::prompt_metadata();
-    SEPPIA_TEST_EQ(meta.recipient_prefix, std::string_view(" to="));
-    SEPPIA_TEST_EQ(meta.message_sep, std::string_view("<|message|>"));
-    SEPPIA_TEST_EQ(meta.structured_output_header, std::string_view("to=user<|message|>"));
-    SEPPIA_TEST_EQ(meta.required_stop_ids[0], mg::k_eos_token_id);
-    SEPPIA_TEST_EQ(meta.required_stop_ids[1], mg::k_eot_token_id);
-    SEPPIA_TEST_CHECK(meta.allow_bare_recipient_switch);
-    SEPPIA_TEST_CHECK(meta.inject_json_schema_in_system);
-    SEPPIA_TEST_CHECK(!meta.supports_disable_thinking);
-
-    SEPPIA_TEST_EQ(mg::reasoning_strength_for("").value(), 512);
-    SEPPIA_TEST_EQ(mg::reasoning_strength_for("low").value(), 8);
-    SEPPIA_TEST_EQ(mg::reasoning_strength_for("medium").value(), 32);
-    SEPPIA_TEST_EQ(mg::reasoning_strength_for("high").value(), 256);
-    SEPPIA_TEST_EQ(mg::reasoning_strength_for("xhigh").value(), 512);
-    SEPPIA_TEST_CHECK(!mg::reasoning_strength_for("none").has_value());
+    const text::ChatDialect& dialect = mg::chat_dialect();
+    SEPPIA_TEST_EQ(dialect.recipient_prefix, std::string_view(" to="));
+    SEPPIA_TEST_EQ(dialect.message_sep, std::string_view("<|message|>"));
+    SEPPIA_TEST_EQ(dialect.structured_output_header, std::string_view("to=user<|message|>"));
+    SEPPIA_TEST_EQ(dialect.required_stops[0], mg::k_eos_token);
+    SEPPIA_TEST_EQ(dialect.required_stops[1], mg::k_eot_token);
+    SEPPIA_TEST_CHECK(dialect.allow_bare_recipient_switch);
+    SEPPIA_TEST_CHECK(dialect.inject_json_schema_in_system);
+    SEPPIA_TEST_EQ(dialect.effort_policy, text::EffortPolicy::four_tier_lmhx);
 
     const text::ChatFormat fmt = test::make_muse_glimmer_chat_format();
     SEPPIA_TEST_EQ(fmt.dialect().name, std::string_view("muse_glimmer"));
@@ -544,7 +537,7 @@ void test_verbatim_chat_template_and_prompt_metadata() {
     def_opts.template_kwargs = Json{{"current_date", "2026-12-20"}};
     const text::RenderedPrompt def_rendered = fmt.render(basic_msgs, nullptr, def_opts);
 
-    SEPPIA_TEST_CHECK(mg::has_leading_bos_token(def_rendered.text));
+    SEPPIA_TEST_CHECK(def_rendered.text.starts_with(mg::k_bos_token));
     SEPPIA_TEST_CHECK(!def_rendered.text.starts_with("<|begin_of_text|><|begin_of_text|>"));
     SEPPIA_TEST_CHECK(def_rendered.ids.size() >= 2);
     SEPPIA_TEST_EQ(def_rendered.ids[0], *bos_id);
@@ -695,18 +688,6 @@ void test_verbatim_chat_template_and_prompt_metadata() {
                       std::string::npos);
     SEPPIA_TEST_CHECK(tool_rendered.text.find("<tool_output name=\"get_weather\">\nSunny 22C\n</tool_output><|eot|>") !=
                       std::string::npos);
-
-    const std::array<int32_t, 4> dup_bos = {mg::k_bos_token_id, mg::k_bos_token_id, 10, 20};
-    const std::vector<int32_t> deduped = mg::guard_double_bos(dup_bos);
-    SEPPIA_TEST_EQ(deduped.size(), std::size_t{3});
-    SEPPIA_TEST_EQ(deduped[0], mg::k_bos_token_id);
-    SEPPIA_TEST_EQ(deduped[1], 10);
-    SEPPIA_TEST_EQ(deduped[2], 20);
-
-    const std::array<int32_t, 3> single_bos = {mg::k_bos_token_id, 10, 20};
-    const std::vector<int32_t> kept = mg::guard_double_bos(single_bos);
-    SEPPIA_TEST_EQ(kept.size(), std::size_t{3});
-    SEPPIA_TEST_EQ(kept[0], mg::k_bos_token_id);
 }
 
 void test_concurrent_probe_and_chat_tsan() {
@@ -797,7 +778,7 @@ void test_concurrent_probe_and_chat_tsan() {
                               {"properties", {{"ok", {{"type", "boolean"}}}}}}}}}}},
                     };
                     const text::RenderedPrompt out = fmt.render(msgs, tools, opts);
-                    SEPPIA_TEST_CHECK(mg::has_leading_bos_token(out.text));
+                    SEPPIA_TEST_CHECK(out.text.starts_with(mg::k_bos_token));
                     SEPPIA_TEST_CHECK(out.text.find("\"calc.add\"") != std::string::npos);
                     SEPPIA_TEST_CHECK(out.text.find("\"calc.mul\"") == std::string::npos);
                 }

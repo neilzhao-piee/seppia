@@ -305,7 +305,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         }
 
         flush_pending_swa_if_needed(s);
-        ensure_mapped_ctx(pos + m, s);
+        ensure_mapped_ctx(pos + m);
         if (is_tree) {
             CUDA_CHECK(cudaMemcpyAsync(st.dev_tree_spec, prop.tree_spec_dev,
                                        sizeof(kernels::TreeSpec), cudaMemcpyDeviceToDevice, s));

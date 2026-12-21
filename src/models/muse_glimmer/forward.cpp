@@ -75,7 +75,7 @@ void Runtime::stage_step_in(Stream s) {
 
 void Runtime::embed_tokens_to_bf16(nn::Ctx& c, const int32_t* tok_dev,
                                    std::span<const int32_t> host_tokens, int rows,
-                                   nn::Tensor<__nv_bfloat16> out) {
+                                   nn::Tensor<__nv_bfloat16> out) const {
     nn::Embedding emb{weights_->embed, nullptr, &paths(), weights_->arch.rms_norm_eps};
     if (weights_->embed_on_host) {
         if (!host_tokens.empty()) {
@@ -98,7 +98,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                            int bucket_slots, bool is_prefill, bool defer_swa,
                            const int32_t* block_table, int max_pages, float* logits_out,
                            __nv_bfloat16* y_final_out, int slot_id, __nv_bfloat16* taps_out,
-                           const kernels::TreeSpec* tree_spec_dev, bool embed_already_normed) {
+                           const kernels::TreeSpec* tree_spec_dev, bool embed_already_normed) const {
     auto outer = c.scope();
     const ArchParams& arch = weights_->arch;
     State& st = *state_;
@@ -161,6 +161,63 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
         int chunk = 4096;
         apply_nvfp4_step_mode(dw, cur_rows, chunk);
         return nn::Linear{dw, nullptr, &facts(), &paths(), chunk};
+    };
+
+    auto stash_swa_kv = [&](std::size_t si, const __nv_bfloat16* k_data,
+                            const __nv_bfloat16* v_data, int count_rows) {
+        const std::size_t kv_bytes = static_cast<std::size_t>(count_rows) *
+                                     static_cast<std::size_t>(kv_dim) * sizeof(uint16_t);
+        CUDA_CHECK(cudaMemcpyAsync(st.swa_k_stash[si], k_data, kv_bytes, cudaMemcpyDeviceToDevice,
+                                   c.stream));
+        CUDA_CHECK(cudaMemcpyAsync(st.swa_v_stash[si], v_data, kv_bytes, cudaMemcpyDeviceToDevice,
+                                   c.stream));
+    };
+
+    auto pack_full_kv = [&](std::size_t fi, const __nv_bfloat16* k_data,
+                            const __nv_bfloat16* v_data, int count_rows, void* k_sink_slot,
+                            void* v_sink_slot, void* k_win_slot, void* v_win_slot,
+                            bool use_paged) {
+        if (use_paged) {
+            kernels::attn::GqaPackKvPaged pk{};
+            pk.format = st.kv_fmt;
+            pk.k = k_data;
+            pk.v = v_data;
+            pk.tokens = count_rows;
+            pk.pos0 = pos0;
+            pk.block_table = block_table;
+            pk.max_pages = max_pages;
+            pk.k_cache = st.kv_k[fi];
+            pk.v_cache = st.kv_v[fi];
+            pk.aux_cache = st.kv_aux[fi];
+            pk.k_page_stride_bytes = st.kv_k_page_stride;
+            pk.v_page_stride_bytes = st.kv_v_page_stride;
+            pk.aux_page_stride_bytes = st.kv_aux_page_stride;
+            pk.k_sink = k_sink_slot;
+            pk.v_sink = v_sink_slot;
+            pk.k_win = k_win_slot;
+            pk.v_win = v_win_slot;
+            pk.shape = gqa_shape;
+            kernels::attn::gqa_pack_kv_paged(pk, c.stream);
+        } else {
+            kernels::attn::GqaPackKv pk{};
+            pk.format = st.kv_fmt;
+            pk.k = k_data;
+            pk.v = v_data;
+            pk.tokens = count_rows;
+            pk.pos0 = pos0;
+            pk.pos_dev = pos_dev;
+            pk.k_cache = st.kv_k[fi];
+            pk.v_cache = st.kv_v[fi];
+            pk.aux_cache = st.kv_aux[fi];
+            pk.k_sink = k_sink_slot;
+            pk.v_sink = v_sink_slot;
+            pk.k_win = k_win_slot;
+            pk.v_win = v_win_slot;
+            pk.block_table = block_table;
+            pk.max_pages = max_pages;
+            pk.shape = gqa_shape;
+            kernels::attn::gqa_pack_kv(pk, c.stream);
+        }
     };
 
     for (int l = 0; l < arch.num_layers; ++l) {
@@ -298,47 +355,8 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                                 ? static_cast<std::byte*>(st.kv_v_win[fi]) +
                                       static_cast<int64_t>(slot_id) * st.win_slot_stride
                                 : nullptr;
-                        if (block_table != nullptr) {
-                            kernels::attn::GqaPackKvPaged pk{};
-                            pk.format = st.kv_fmt;
-                            pk.k = k_buf.data;
-                            pk.v = v_buf.data;
-                            pk.tokens = active_rows;
-                            pk.pos0 = pos0;
-                            pk.block_table = block_table;
-                            pk.max_pages = max_pages;
-                            pk.k_cache = st.kv_k[fi];
-                            pk.v_cache = st.kv_v[fi];
-                            pk.aux_cache = st.kv_aux[fi];
-                            pk.k_page_stride_bytes = st.kv_k_page_stride;
-                            pk.v_page_stride_bytes = st.kv_v_page_stride;
-                            pk.aux_page_stride_bytes = st.kv_aux_page_stride;
-                            pk.k_sink = k_sink_slot;
-                            pk.v_sink = v_sink_slot;
-                            pk.k_win = k_win_slot;
-                            pk.v_win = v_win_slot;
-                            pk.shape = gqa_shape;
-                            kernels::attn::gqa_pack_kv_paged(pk, c.stream);
-                        } else {
-                            kernels::attn::GqaPackKv pk{};
-                            pk.format = st.kv_fmt;
-                            pk.k = k_buf.data;
-                            pk.v = v_buf.data;
-                            pk.tokens = active_rows;
-                            pk.pos0 = pos0;
-                            pk.pos_dev = pos_dev;
-                            pk.k_cache = st.kv_k[fi];
-                            pk.v_cache = st.kv_v[fi];
-                            pk.aux_cache = st.kv_aux[fi];
-                            pk.k_sink = k_sink_slot;
-                            pk.v_sink = v_sink_slot;
-                            pk.k_win = k_win_slot;
-                            pk.v_win = v_win_slot;
-                            pk.block_table = block_table;
-                            pk.max_pages = max_pages;
-                            pk.shape = gqa_shape;
-                            kernels::attn::gqa_pack_kv(pk, c.stream);
-                        }
+                        pack_full_kv(fi, k_buf.data, v_buf.data, active_rows, k_sink_slot,
+                                     v_sink_slot, k_win_slot, v_win_slot, block_table != nullptr);
                     }
                 }
                 return;
@@ -350,15 +368,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                 const auto si = static_cast<std::size_t>(blk.swa_idx);
                 const int win = arch.sliding_window_tokens;
                 if (is_batched) {
-                    const std::size_t kv_bytes = static_cast<std::size_t>(active_rows) *
-                                                 static_cast<std::size_t>(kv_dim) *
-                                                 sizeof(uint16_t);
                     if (!c.is_measuring()) {
                         if (defer_swa) {
-                            CUDA_CHECK(cudaMemcpyAsync(st.swa_k_stash[si], k_buf.data, kv_bytes,
-                                                       cudaMemcpyDeviceToDevice, c.stream));
-                            CUDA_CHECK(cudaMemcpyAsync(st.swa_v_stash[si], v_buf.data, kv_bytes,
-                                                       cudaMemcpyDeviceToDevice, c.stream));
+                            stash_swa_kv(si, k_buf.data, v_buf.data, active_rows);
                         } else {
                             kernels_mg::swa_ring_write_slots(
                                 k_buf.data, v_buf.data, st.swa_k_ring[si], st.swa_v_ring[si],
@@ -438,13 +450,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                             gd.window = win;
                             (void)kernels::attn::gqa_decode(gd, c.stream);
                             if (defer_swa) {
-                                const std::size_t kv_bytes =
-                                    static_cast<std::size_t>(active_rows) *
-                                    static_cast<std::size_t>(kv_dim) * sizeof(uint16_t);
-                                CUDA_CHECK(cudaMemcpyAsync(st.swa_k_stash[si], k_buf.data, kv_bytes,
-                                                           cudaMemcpyDeviceToDevice, c.stream));
-                                CUDA_CHECK(cudaMemcpyAsync(st.swa_v_stash[si], v_buf.data, kv_bytes,
-                                                           cudaMemcpyDeviceToDevice, c.stream));
+                                stash_swa_kv(si, k_buf.data, v_buf.data, active_rows);
                             } else if (use_overlay) {
                                 kernels_mg::swa_ring_commit_range(
                                     k_buf.data, v_buf.data, k_ring_slot, v_ring_slot, pos0, pos_dev,
@@ -484,13 +490,7 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                             gp.window = win;
                             kernels::attn::gqa_prefill(gp, c.stream);
                             if (defer_swa) {
-                                const std::size_t kv_bytes =
-                                    static_cast<std::size_t>(active_rows) *
-                                    static_cast<std::size_t>(kv_dim) * sizeof(uint16_t);
-                                CUDA_CHECK(cudaMemcpyAsync(st.swa_k_stash[si], k_buf.data, kv_bytes,
-                                                           cudaMemcpyDeviceToDevice, c.stream));
-                                CUDA_CHECK(cudaMemcpyAsync(st.swa_v_stash[si], v_buf.data, kv_bytes,
-                                                           cudaMemcpyDeviceToDevice, c.stream));
+                                stash_swa_kv(si, k_buf.data, v_buf.data, active_rows);
                             } else {
                                 kernels_mg::swa_ring_commit_range(
                                     k_buf.data, v_buf.data, k_ring_slot, v_ring_slot, pos0, pos_dev,
@@ -605,47 +605,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                     auto ws = ws_b > 0 ? c.alloc_ws(ws_b) : nn::Workspace{};
                     if (!c.is_measuring()) {
                         if (!direct_full_kv) {
-                            if (block_table != nullptr && is_prefill) {
-                                kernels::attn::GqaPackKvPaged pk{};
-                                pk.format = st.kv_fmt;
-                                pk.k = k_buf.data;
-                                pk.v = v_buf.data;
-                                pk.tokens = active_rows;
-                                pk.pos0 = pos0;
-                                pk.block_table = block_table;
-                                pk.max_pages = max_pages;
-                                pk.k_cache = st.kv_k[fi];
-                                pk.v_cache = st.kv_v[fi];
-                                pk.aux_cache = st.kv_aux[fi];
-                                pk.k_page_stride_bytes = st.kv_k_page_stride;
-                                pk.v_page_stride_bytes = st.kv_v_page_stride;
-                                pk.aux_page_stride_bytes = st.kv_aux_page_stride;
-                                pk.k_sink = k_sink_slot;
-                                pk.v_sink = v_sink_slot;
-                                pk.k_win = k_win_slot;
-                                pk.v_win = v_win_slot;
-                                pk.shape = gqa_shape;
-                                kernels::attn::gqa_pack_kv_paged(pk, c.stream);
-                            } else {
-                                kernels::attn::GqaPackKv pk{};
-                                pk.format = st.kv_fmt;
-                                pk.k = k_buf.data;
-                                pk.v = v_buf.data;
-                                pk.tokens = active_rows;
-                                pk.pos0 = pos0;
-                                pk.pos_dev = pos_dev;
-                                pk.k_cache = st.kv_k[fi];
-                                pk.v_cache = st.kv_v[fi];
-                                pk.aux_cache = st.kv_aux[fi];
-                                pk.k_sink = k_sink_slot;
-                                pk.v_sink = v_sink_slot;
-                                pk.k_win = k_win_slot;
-                                pk.v_win = v_win_slot;
-                                pk.block_table = block_table;
-                                pk.max_pages = max_pages;
-                                pk.shape = gqa_shape;
-                                kernels::attn::gqa_pack_kv(pk, c.stream);
-                            }
+                            pack_full_kv(fi, k_buf.data, v_buf.data, active_rows, k_sink_slot,
+                                         v_sink_slot, k_win_slot, v_win_slot,
+                                         block_table != nullptr && is_prefill);
                         }
 
                         if (use_prefill_kernel) {
@@ -900,9 +862,10 @@ void Runtime::measure_and_alloc_decode_scratch() {
         k_max_step_rows);
     const std::array<int, 8> probe_rows{1, 8, 12, k_max_decode_m, 32, 64, max_r, k_max_step_rows};
     const int64_t dummy_pos = 0;
+    const kernels::SlotInput* const measure_slots = state_->batch_sampler.slot_inputs_dev();
     for (int r : probe_rows) {
         for (bool paged : {false, true}) {
-            if (paged && (state_->dev_batch_slots == nullptr || r > state_->batch_logits_rows)) {
+            if (paged && (measure_slots == nullptr || r > state_->batch_logits_rows)) {
                 continue;
             }
             StepGraphKey key{};
@@ -914,7 +877,7 @@ void Runtime::measure_and_alloc_decode_scratch() {
                                   : (r > 1 ? StepKind::wide_verify : StepKind::linear_decode);
             nn::Ctx m = nn::Ctx::measure();
             forward_step(m, key, r, 0, paged ? nullptr : &dummy_pos, nullptr, nullptr,
-                         paged ? state_->dev_batch_slots : nullptr,
+                         paged ? measure_slots : nullptr,
                          static_cast<int>(key.bucket_slots), false, false, nullptr, 0,
                          state_->dev_logits, state_->dev_y_final, 0);
             peak = std::max(peak, m.total_bytes());
@@ -946,9 +909,8 @@ std::size_t Runtime::measure_prefill_scratch_bytes(int target) const {
     for (int p : probe_lens) {
         const int probe_pos0 = weights_->arch.sliding_window_tokens;
         nn::Ctx m = nn::Ctx::measure();
-        const_cast<Runtime*>(this)->forward_step(m, key, p, probe_pos0, nullptr, nullptr, nullptr,
-                                                 nullptr, 1, true, false, nullptr, 0,
-                                                 state_->dev_logits, nullptr, 0);
+        forward_step(m, key, p, probe_pos0, nullptr, nullptr, nullptr, nullptr, 1, true, false,
+                     nullptr, 0, state_->dev_logits, nullptr, 0);
         need = std::max(need, m.total_bytes());
     }
     return need;
@@ -1030,7 +992,7 @@ const float* Runtime::run_step(int m) {
     Stream s = stream_.get();
     record_perf_gates();
     flush_pending_swa_if_needed(s);
-    ensure_mapped_ctx(state_->cur_pos + m, s);
+    ensure_mapped_ctx(state_->cur_pos + m);
 
     if (weights_->embed_on_host) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
@@ -1079,7 +1041,7 @@ void Runtime::run_greedy_step1() {
     Stream s = stream_.get();
     record_perf_gates();
     flush_pending_swa_if_needed(s);
-    ensure_mapped_ctx(state_->cur_pos + 1, s);
+    ensure_mapped_ctx(state_->cur_pos + 1);
 
     if (weights_->embed_on_host) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
@@ -1143,7 +1105,7 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
     Stream s = stream_.get();
     record_perf_gates();
     flush_pending_swa_if_needed(s);
-    ensure_mapped_ctx(req.start_pos + n_tok, s);
+    ensure_mapped_ctx(req.start_pos + n_tok);
 
     const int32_t* bt = nullptr;
     int max_pages = 0;

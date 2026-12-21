@@ -214,52 +214,6 @@ swa_ring_commit_slots_layers_kernel(const SwaLayerRingDesc* __restrict__ descs, 
     }
 }
 
-__device__ __forceinline__ float block_reduce_sum_256(float v) {
-    __shared__ float s_warp[8];
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-    }
-    if (lane == 0) s_warp[warp] = v;
-    __syncthreads();
-    float total = (static_cast<int>(threadIdx.x) < 8) ? s_warp[lane] : 0.0f;
-    if (warp == 0) {
-#pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
-            total += __shfl_down_sync(0xFFFFFFFFu, total, off);
-        }
-    }
-    __shared__ float s_total;
-    if (threadIdx.x == 0) s_total = total;
-    __syncthreads();
-    return s_total;
-}
-
-__device__ __forceinline__ float block_reduce_sum_512(float v) {
-    __shared__ float s_warp[16];
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
-    }
-    if (lane == 0) s_warp[warp] = v;
-    __syncthreads();
-    float total = (static_cast<int>(threadIdx.x) < 16) ? s_warp[lane] : 0.0f;
-    if (warp == 0) {
-#pragma unroll
-        for (int off = 8; off > 0; off >>= 1) {
-            total += __shfl_down_sync(0xFFFFFFFFu, total, off);
-        }
-    }
-    __shared__ float s_total;
-    if (threadIdx.x == 0) s_total = total;
-    __syncthreads();
-    return s_total;
-}
-
 __global__ void __launch_bounds__(512, 2)
 post_norm_add_pre_norm_bf16_kernel(const __nv_bfloat16* __restrict__ sub_in,
                                    __nv_bfloat16* __restrict__ res_io,
@@ -268,6 +222,7 @@ post_norm_add_pre_norm_bf16_kernel(const __nv_bfloat16* __restrict__ sub_in,
                                    const float* __restrict__ pre_w, float pre_eps, int rows,
                                    int hidden) {
     __shared__ __align__(16) uint16_t s_row[8192];
+    __shared__ float s_red[16];
     const int row = static_cast<int>(blockIdx.x);
     if (row >= rows) return;
     const int tid = static_cast<int>(threadIdx.x);
@@ -288,8 +243,8 @@ post_norm_add_pre_norm_bf16_kernel(const __nv_bfloat16* __restrict__ sub_in,
         const float2 fb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
         sq_post = fmaf(fa.x, fa.x, fmaf(fa.y, fa.y, fmaf(fb.x, fb.x, fmaf(fb.y, fb.y, sq_post))));
     }
-    const float inv_post =
-        rsqrtf(block_reduce_sum_512(sq_post) / static_cast<float>(hidden) + post_eps);
+    const float inv_post = rsqrtf(
+        kernels::block_reduce_sum<512>(sq_post, s_red) / static_cast<float>(hidden) + post_eps);
 
     float sq_pre = 0.0f;
     for (int i = tid; i < vecs; i += 512) {
@@ -314,8 +269,8 @@ post_norm_add_pre_norm_bf16_kernel(const __nv_bfloat16* __restrict__ sub_in,
         const float2 f1 = __bfloat1622float2(out1);
         sq_pre = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq_pre))));
     }
-    const float inv_pre =
-        rsqrtf(block_reduce_sum_512(sq_pre) / static_cast<float>(hidden) + pre_eps);
+    const float inv_pre = rsqrtf(
+        kernels::block_reduce_sum<512>(sq_pre, s_red) / static_cast<float>(hidden) + pre_eps);
 
     for (int i = tid; i < vecs; i += 512) {
         const uint2 rv = sm_v[i];
@@ -331,6 +286,7 @@ post_norm_add_pre_norm_bf16_kernel(const __nv_bfloat16* __restrict__ sub_in,
 
 __global__ void __launch_bounds__(256)
 apply_edit_bf16_kernel(__nv_bfloat16* __restrict__ x, int rows, int hidden, edit::Visit visit) {
+    __shared__ float s_red[8];
     const int row = static_cast<int>(blockIdx.x);
     if (row >= rows) return;
     const int tid = static_cast<int>(threadIdx.x);
@@ -351,8 +307,8 @@ apply_edit_bf16_kernel(__nv_bfloat16* __restrict__ x, int rows, int hidden, edit
             dot_r += v * visit.ablation_dir[c];
             if (has_det) dot_d += v * visit.ablation_detector[c];
         }
-        dot_r = block_reduce_sum_256(dot_r);
-        if (has_det) dot_d = block_reduce_sum_256(dot_d);
+        dot_r = kernels::block_reduce_sum<256>(dot_r, s_red);
+        if (has_det) dot_d = kernels::block_reduce_sum<256>(dot_d, s_red);
         __shared__ float s_coeff;
         if (tid == 0) {
             const float4 ap = *reinterpret_cast<const float4*>(visit.ablation_params);

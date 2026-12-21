@@ -355,11 +355,8 @@ void test_synthetic_encoder_zero_growth(Stream stream) {
     vcfg.adapter_dim = 128;
     constexpr int k_llm_hidden = 256;
 
-    const std::filesystem::path tmp_dir =
-        std::filesystem::temp_directory_path() / "seppia_test_mg_vision_synth";
-    std::error_code ec;
-    std::filesystem::remove_all(tmp_dir, ec);
-    std::filesystem::create_directories(tmp_dir);
+    seppia::test::TempDir tmp("seppia_test_mg_vision_synth");
+    const std::filesystem::path& tmp_dir = tmp.path();
 
     std::vector<StEntry> entries;
     const int d = vcfg.hidden;
@@ -451,8 +448,6 @@ void test_synthetic_encoder_zero_growth(Stream stream) {
 
     enc.release_scratch();
     SEPPIA_TEST_CHECK(enc.scratch_capacity_bytes() == 0);
-
-    std::filesystem::remove_all(tmp_dir, ec);
 }
 
 void test_attn_tc_hd96_nonsquare_and_fused_qkv(Stream stream) {
@@ -552,7 +547,7 @@ void test_attn_tc_hd96_nonsquare_and_fused_qkv(Stream stream) {
 }  // namespace
 
 int main() {
-    if (seppia::test::skip_without_gpu()) return 0;
+    if (seppia::test::skip_without_gpu()) return seppia::test::k_skip_code;
     cuda::OwnedStream stream = cuda::OwnedStream::create(true);
     test_pos_emb_ij_nonsquare(stream.get());
     test_attn_fp16_overflow_stress(stream.get());
