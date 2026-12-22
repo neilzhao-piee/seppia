@@ -454,6 +454,33 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, std::size_t 
     if (g.ab_type == CUDA_R_16BF) {
         set_workspace(0);
         set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
+        constexpr int64_t k_bf16_ref_m = 128;
+        if (g.m != k_bf16_ref_m) {
+            cublasLtMatrixLayout_t ref_x = nullptr;
+            cublasLtMatrixLayout_t ref_y = nullptr;
+            if (cublasLtMatrixLayoutCreate(&ref_x, g.ab_type, g.k, k_bf16_ref_m,
+                                           g.ldx > 0 ? g.ldx : g.k) == CUBLAS_STATUS_SUCCESS &&
+                cublasLtMatrixLayoutCreate(&ref_y, g.cd_type, g.n, k_bf16_ref_m,
+                                           g.ldy > 0 ? g.ldy : g.n) == CUBLAS_STATUS_SUCCESS) {
+                cublasLtMatmulHeuristicResult_t ref_pick{};
+                int ref_found = 0;
+                if (cublasLtMatmulAlgoGetHeuristic(lt_handle, d.op, d.w, ref_x, ref_y, ref_y,
+                                                   d.pref, 1, &ref_pick, &ref_found) ==
+                        CUBLAS_STATUS_SUCCESS &&
+                    ref_found > 0) {
+                    cublasLtMatmulHeuristicResult_t chk{};
+                    if (cublasLtMatmulAlgoCheck(lt_handle, d.op, d.w, d.x, d.y, d.y,
+                                                &ref_pick.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                        chk.workspaceSize <= ws_bytes) {
+                        entry.algo = ref_pick.algo;
+                        entry.found = true;
+                    }
+                }
+            }
+            if (ref_y) cublasLtMatrixLayoutDestroy(ref_y);
+            if (ref_x) cublasLtMatrixLayoutDestroy(ref_x);
+            if (entry.found) return entry;
+        }
     }
     entry.found = query_heuristic();
     if (!entry.found && ada_fp8_no_splitk) {
