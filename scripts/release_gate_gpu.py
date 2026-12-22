@@ -58,6 +58,7 @@ FORBIDDEN_BATCH_MTP_WARN_TAGS: frozenset[str] = frozenset(
 CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
     "B1_tight_20g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B2_tight_12g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
+    "B3_tight_12g_mistral5": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "C2_batch_matrix_nemochonk": frozenset({"auto_embed_host"}),
 }
 

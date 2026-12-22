@@ -351,7 +351,7 @@ class ReleaseGateGpuTests(unittest.TestCase):
             "auto_embed_host(x1)",
             "spill_mode_gpu_fallback(x1)",
         ]
-        for cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
+        for cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4", "B3_tight_12g_mistral5"):
             m = dict(base_b1, perf_warns=allowed_warns)
             self.assertEqual(gate.evaluate_case_floors(cid, m), [])
 
