@@ -18,30 +18,6 @@ namespace {
 
 using namespace detail;
 
-int pick_wave_balanced_split_k(int n_tiles, int n_blks, int max_sk, int eff_sms) noexcept {
-    if (max_sk < 2 || n_tiles <= 0 || n_blks < 64) return 1;
-    if (n_tiles == eff_sms && n_blks >= 128) return 1;
-    if ((n_tiles % eff_sms) == 0) return 1;
-    const int waves1 = (n_tiles + eff_sms - 1) / eff_sms;
-    if (n_tiles * 100 >= waves1 * eff_sms * 88) return 1;
-    int best_sk = 1;
-    int best_score = (n_tiles * 1000) / (waves1 * eff_sms);
-    for (int cand : {2, 4}) {
-        if (cand > max_sk || n_blks < cand * 16) continue;
-        const int ctas = n_tiles * cand;
-        if (ctas > eff_sms * 8) continue;
-        const int waves = (ctas + eff_sms - 1) / eff_sms;
-        int score = (ctas * 1000) / (waves * eff_sms);
-        if (ctas >= eff_sms * 3 && n_blks >= cand * 24) score += 60;
-        if ((n_blks % cand) == 0) score += 20;
-        if (score > best_score) {
-            best_score = score;
-            best_sk = cand;
-        }
-    }
-    return best_sk;
-}
-
 template <weights::DenseFormat Fmt, int BT, bool IsM1, int Step, l2::Evict Evict,
           bool FullK = false>
 __device__ __forceinline__ void s8tc_accumulate_strided_k(
@@ -273,81 +249,6 @@ s8tc_gemv_16r_sk_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __re
     }
 }
 
-template <bool OutF32, l2::Evict Evict>
-__global__ void __launch_bounds__(128)
-s8tc_gemv_q8_m1_4r_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __restrict__ q8_qs,
-                          const float2* __restrict__ q8_ds, void* __restrict__ out, int rows,
-                          int cols, DenseEpilogue epi) {
-    const int cta = static_cast<int>(blockIdx.x);
-    const int tile_idx = cta >> 2;
-    const int pair_in_tile = cta & 3;
-    const int row0 = tile_idx * 16 + pair_in_tile * 2;
-    if (row0 >= rows) return;
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int sub_b = lane >> 3;
-    const int sub_lane = lane & 7;
-    const int local_gid = sub_lane >> 2;
-    const int gth = sub_lane & 3;
-    const int gid = pair_in_tile * 2 + local_gid;
-    const int tile_lane = gid * 4 + gth;
-    const int n_blks = cols >> 5;
-    constexpr std::size_t k_tb = s8tc_tile_bytes_ct<weights::DenseFormat::q8_0>();
-    const uint8_t* tp =
-        w_tiles + static_cast<std::size_t>(tile_idx) * static_cast<std::size_t>(n_blks) * k_tb;
-    const uint64_t wpol = l2::policy<Evict>();
-
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    const int blk_start = wid * 4 + sub_b;
-    if (blk_start < n_blks) {
-        RawTile<weights::DenseFormat::q8_0> cur =
-            fetch_raw_tile<weights::DenseFormat::q8_0, Evict>(
-                tp + static_cast<std::size_t>(blk_start) * k_tb, tile_lane, gid, wpol);
-        pdl_wait();
-        for (int blk = blk_start; blk < n_blks; blk += 16) {
-            RawTile<weights::DenseFormat::q8_0> nxt{};
-            const int nblk = blk + 16;
-            if (nblk < n_blks) {
-                nxt = fetch_raw_tile<weights::DenseFormat::q8_0, Evict>(
-                    tp + static_cast<std::size_t>(nblk) * k_tb, tile_lane, gid, wpol);
-            }
-            dp4a_q8_tile_step_m1(cur, q8_qs, q8_ds, blk, gth, acc0, acc1);
-            cur = nxt;
-        }
-    } else {
-        pdl_wait();
-    }
-
-    acc0 = gth_reduce_sum(acc0);
-    acc1 = gth_reduce_sum(acc1);
-    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 8);
-    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 16);
-    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 8);
-    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 16);
-
-    __shared__ float sm[4][4];
-    if (sub_b == 0 && gth == 0) {
-        sm[wid][local_gid] = acc0;
-        sm[wid][local_gid + 2] = acc1;
-    }
-    __syncthreads();
-    if (tid < 4) {
-        const int r_in_16 = pair_in_tile * 2 + (tid & 1) + ((tid >> 1) * 8);
-        const int gr = tile_idx * 16 + r_in_16;
-        if (gr < rows) {
-            const float s = (sm[0][tid] + sm[1][tid]) + (sm[2][tid] + sm[3][tid]);
-            if constexpr (OutF32) {
-                static_cast<float*>(out)[gr] = round_bf16(s);
-            } else {
-                store_dense_bf16(static_cast<uint16_t*>(out), static_cast<std::size_t>(gr), s, epi);
-            }
-        }
-    }
-    pdl_trigger();
-}
-
 template <weights::DenseFormat Fmt, int BT, bool OutF32, bool IsM1, l2::Evict Evict>
 __global__ void __launch_bounds__(128)
 s8tc_gemv_16r_splitk_fused_kernel(const uint8_t* __restrict__ w_tiles,
@@ -569,7 +470,8 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
     const bool pdl = (m <= 32) && use_pdl;
     auto dispatch_tile = [&](auto ev_tag) {
         constexpr l2::Evict k_ev = decltype(ev_tag)::value;
-        if (n_blks <= 8 && ((n_tiles + 3) / 4) * static_cast<int>(gm) >= eff_sms) {
+        if ((n_blks <= 8 && ((n_tiles + 3) / 4) >= eff_sms) ||
+            (OutF32 && ((n_tiles + 3) / 4) >= eff_sms * 4)) {
             const dim3 grid(gm, static_cast<unsigned>((n_tiles + 3) / 4));
             CUDA_CHECK(pdl_launch(s8tc_gemv_64r_kernel<Fmt, BT, OutF32, k_ev>, grid, dim3(128), 0,
                                   stream, pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols, m, epi));
@@ -577,25 +479,11 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
             const dim3 grid(gm, static_cast<unsigned>(n_tiles));
             if constexpr (BT == 1) {
                 if (m == 1) {
-                    const bool wide = (n_tiles <= 2 * eff_sms) ||
-                                      (n_tiles <= 3 * eff_sms && (n_tiles % eff_sms) != 0);
-                    if (wide && n_blks >= 32) {
-                        CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, 1, 8, OutF32, k_ev, true>,
-                                              grid, dim3(256), 0, stream, pdl, w_bytes, q8_qs,
-                                              q8_ds, out, w.rows, w.cols, m, epi));
-                    } else {
-                        CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, 1, 4, OutF32, k_ev, true>,
-                                              grid, dim3(128), 0, stream, pdl, w_bytes, q8_qs,
-                                              q8_ds, out, w.rows, w.cols, m, epi));
-                    }
+                    CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, 1, 4, OutF32, k_ev, true>,
+                                          grid, dim3(128), 0, stream, pdl, w_bytes, q8_qs, q8_ds,
+                                          out, w.rows, w.cols, m, epi));
                     return;
                 }
-            }
-            if (n_tiles * static_cast<int>(gm) <= eff_sms && n_blks >= 16) {
-                CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, BT, 16, OutF32, k_ev>, grid,
-                                      dim3(512), 0, stream, pdl, w_bytes, q8_qs, q8_ds, out,
-                                      w.rows, w.cols, m, epi));
-                return;
             }
             CUDA_CHECK(pdl_launch(s8tc_gemv_16r_sk_kernel<Fmt, BT, 4, OutF32, k_ev>, grid, dim3(128),
                                   0, stream, pdl, w_bytes, q8_qs, q8_ds, out, w.rows, w.cols, m,
@@ -612,29 +500,20 @@ void launch_s8tc_gemv_bt(const weights::Dense& w, int m, const int32_t* q8_qs, c
 int compute_s8tc_split_k(int n_tiles, int n_blks, int m, int eff_sms,
                          bool has_split_scratch) noexcept {
     const bool partial_wave = (n_tiles < eff_sms) && (n_tiles * 2 > eff_sms);
-    const int min_blks = (n_tiles >= eff_sms) ? 64 : ((m == 1 && partial_wave) ? 16 : 32);
-    if (m <= 0 || m > 32 || n_tiles <= 0 || n_tiles >= 3 * eff_sms || !has_split_scratch ||
-        n_tiles > k_q8_done_max_tiles || n_blks < min_blks) {
+    if (m <= 0 || m > 32 || n_tiles <= 0 || n_tiles >= eff_sms || !has_split_scratch ||
+        n_tiles > k_q8_done_max_tiles || n_blks < 32) {
         return 1;
     }
-    const std::size_t elem_stride = static_cast<std::size_t>(m) * 16u;
+    const std::size_t elem_stride = static_cast<std::size_t>(32) * 16u;
     const int max_sk_mem = static_cast<int>(
         k_q8_partial_floats / (static_cast<std::size_t>(n_tiles) * elem_stride));
     const int max_sk = std::min({16, n_blks / 4, max_sk_mem});
-    if (n_tiles < eff_sms) {
-        const int target_ctas =
-            partial_wave
-                ? (eff_sms * 4)
-                : ((m == 1) ? (eff_sms * 2)
-                            : ((n_tiles * 8 < eff_sms) ? ((eff_sms * 5) / 2) : (eff_sms * 2)));
-        int split_k = pick_s8tc_split_k(n_tiles, n_blks, max_sk, target_ctas);
-        if (split_k == 1 && max_sk >= 2) split_k = 2;
-        return split_k;
-    }
-    if (m > 1) {
-        return pick_wave_balanced_split_k(n_tiles, n_blks, max_sk, eff_sms);
-    }
-    return 1;
+    const int target_ctas =
+        partial_wave ? (eff_sms * 4)
+                     : ((n_tiles * 8 < eff_sms) ? ((eff_sms * 5) / 2) : (eff_sms * 2));
+    int split_k = pick_s8tc_split_k(n_tiles, n_blks, max_sk, target_ctas);
+    if (split_k == 1 && max_sk >= 2) split_k = 2;
+    return split_k;
 }
 
 template <weights::DenseFormat Fmt, l2::Evict Evict>
@@ -666,22 +545,6 @@ void launch_s8tc_gemv_fmt(const weights::Dense& w, int m, const int32_t* q8_qs, 
     };
 
     switch (path) {
-        case S8tcPath::q8_m1_4r: {
-            if constexpr (Fmt == weights::DenseFormat::q8_0) {
-                const dim3 grid(static_cast<unsigned>(n_tiles * 4));
-                if (out_f32 != nullptr) {
-                    CUDA_CHECK(pdl_launch(s8tc_gemv_q8_m1_4r_kernel<true, Evict>, grid, dim3(128),
-                                          0, stream, use_pdl, w_bytes, q8_qs, q8_ds, out, w.rows,
-                                          w.cols, epi));
-                } else {
-                    CUDA_CHECK(pdl_launch(s8tc_gemv_q8_m1_4r_kernel<false, Evict>, grid, dim3(128),
-                                          0, stream, use_pdl, w_bytes, q8_qs, q8_ds, out, w.rows,
-                                          w.cols, epi));
-                }
-                return;
-            }
-            SEPPIA_UNREACHABLE();
-        }
         case S8tcPath::splitk_bt1_m1:
             for_bools(
                 [&](auto out_c) {
@@ -778,10 +641,6 @@ S8tcPath pick_s8tc_path(const weights::Dense& w, int m, bool /*out_f32*/, int sm
     const int n_tiles = (w.rows + 15) >> 4;
     const int n_blks = w.cols >> 5;
     const int eff_sms = std::max(1, sms);
-    if (w.format == weights::DenseFormat::q8_0 && m == 1 && n_tiles * 5 <= eff_sms * 8 &&
-        n_tiles * 2 >= (eff_sms * 3) / 4 && n_blks >= 16) {
-        return S8tcPath::q8_m1_4r;
-    }
     if (compute_s8tc_split_k(n_tiles, n_blks, m, eff_sms, has_split_scratch) > 1) {
         if (m == 1) return S8tcPath::splitk_bt1_m1;
         if (m <= 8) return S8tcPath::splitk_bt1;

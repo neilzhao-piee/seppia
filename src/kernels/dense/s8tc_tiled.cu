@@ -391,33 +391,37 @@ void launch_s8tc_tiled_noct(const weights::Dense& w, int m, const int32_t* q8_qs
                             const float2* q8_ds, uint16_t* out_bf16, int sms, bool use_pdl,
                             bool use_l2, DenseEpilogue epi, cudaStream_t stream) {
     const int n_tiles = (w.rows + 15) >> 4;
+    const int n_blks = w.cols >> 5;
     const int eff_sms = std::max(1, sms);
     const int gm = (m + NOCT * 8 - 1) / (NOCT * 8);
     const bool evict = use_l2 && (gm == 1);
+    const bool use_k1 = (n_blks <= 8) && (((n_tiles + 3) / 4) >= eff_sms);
     l2::dispatch_evict(evict, [&](auto ev_c) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(ev_c)>::value;
         if constexpr (NOCT == 4) {
-            if (n_tiles * gm <= eff_sms * 4) {
-                launch_s8tc_tiled_impl<Fmt, 2, 4, 4, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
+            if (use_k1) {
+                launch_s8tc_tiled_impl<Fmt, 8, 1, 4, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
                                                            epi, stream);
             } else {
-                launch_s8tc_tiled_impl<Fmt, 4, 2, 4, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
+                launch_s8tc_tiled_impl<Fmt, 2, 4, 4, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
                                                            epi, stream);
             }
         } else if constexpr (NOCT == 8) {
-            if (n_tiles * gm <= eff_sms * 4) {
-                launch_s8tc_tiled_impl<Fmt, 2, 4, 8, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
-                                                           epi, stream);
-            } else if (n_tiles * gm < eff_sms * 6) {
-                launch_s8tc_tiled_impl<Fmt, 4, 2, 8, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
+            if (use_k1) {
+                launch_s8tc_tiled_impl<Fmt, 8, 1, 8, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
                                                            epi, stream);
             } else {
-                launch_s8tc_tiled_impl<Fmt, 8, 1, 8, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
+                launch_s8tc_tiled_impl<Fmt, 2, 4, 8, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
                                                            epi, stream);
             }
         } else {
-            launch_s8tc_tiled_impl<Fmt, 4, 2, 16, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl, epi,
-                                                        stream);
+            if (use_k1) {
+                launch_s8tc_tiled_impl<Fmt, 8, 1, 16, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
+                                                            epi, stream);
+            } else {
+                launch_s8tc_tiled_impl<Fmt, 2, 4, 16, k_ev>(w, m, q8_qs, q8_ds, out_bf16, use_pdl,
+                                                            epi, stream);
+            }
         }
     });
 }

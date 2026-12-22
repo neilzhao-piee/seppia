@@ -1596,7 +1596,7 @@ constexpr int gqa_paged_max_splits(int max_rows) noexcept {
 int pick_paged_splits(int max_rows, int base_ctas, int sms) noexcept {
     const int cap = gqa_paged_max_splits(max_rows);
     if (cap <= 1) return 1;
-    const int target = (sms > 0 ? sms : 128) * 2;
+    const int target = std::max(512, (sms > 0 ? sms : 128) * 4);
     const int base = std::max(1, base_ctas);
     const int want = std::max(1, target / base);
     return std::min(cap, want);
@@ -1701,9 +1701,9 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
     const int q_groups = math::ceil_div(gqa, 8);
     const int m_groups = math::ceil_div(a.max_rows, k_dm_nw);
     const bool use_dense_slot =
-        (a.slot_trees == nullptr) && (a.selected_blocks == nullptr || a.top_blocks <= 0) &&
-        a.bucket_slots > 0 && a.max_rows > a.bucket_slots &&
-        (a.bucket_slots * m_groups < a.max_rows);
+        kv::is_sealed(a.format) && (a.slot_trees == nullptr) &&
+        (a.selected_blocks == nullptr || a.top_blocks <= 0) && a.bucket_slots > 0 &&
+        a.max_rows > a.bucket_slots && (a.bucket_slots * m_groups < a.max_rows);
     const int base_ctas =
         (use_dense_slot ? (a.bucket_slots * m_groups) : a.max_rows) * a.shape.kv_heads * q_groups;
     const int splits = (a.scratch != nullptr &&

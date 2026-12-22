@@ -962,7 +962,6 @@ const char* mx_mma_path_name(kernels::dense::MxMmaPath p) noexcept {
 const char* s8tc_path_name(kernels::dense::S8tcPath p) noexcept {
     switch (p) {
         case kernels::dense::S8tcPath::none:          return "none";
-        case kernels::dense::S8tcPath::q8_m1_4r:      return "q8_m1_4r";
         case kernels::dense::S8tcPath::splitk_bt1_m1: return "splitk_bt1_m1";
         case kernels::dense::S8tcPath::splitk_bt1:    return "splitk_bt1";
         case kernels::dense::S8tcPath::splitk_bt2:    return "splitk_bt2";
@@ -1210,7 +1209,6 @@ int audit_s8tc_reachability_2d() {
     }
 
     const std::vector<std::pair<P, F>> expected{
-        {P::q8_m1_4r, F::q8_0},
         {P::splitk_bt1_m1, F::q8_0},
         {P::splitk_bt1_m1, F::q4_k},
         {P::splitk_bt1, F::q8_0},

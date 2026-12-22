@@ -102,7 +102,7 @@ __device__ __forceinline__ void quantize_block32_q8(const uint16_t* __restrict__
     amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1));
     const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax >= 1e-30f) ? (127.0f * __frcp_rn(amax)) : 0.0f;
+    const float inv_d = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
     const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));

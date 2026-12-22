@@ -240,9 +240,9 @@ s8tc_q6k_topk_wide_kernel(const uint8_t* __restrict__ w_tiles, int cols, int val
                     const int c0 = bt * 8 + 2 * gth;
                     const int c1 = c0 + 1;
                     {
-                        float bv = (c0 < loc_m && ok0) ? acc[bt][0] : -INFINITY;
+                        float bv = (c0 < loc_m && ok0) ? round_bf16(acc[bt][0]) : -INFINITY;
                         int32_t bi = (c0 < loc_m && ok0) ? r0 : 0x7FFFFFFF;
-                        const float v1 = (c0 < loc_m && ok1) ? acc[bt][2] : -INFINITY;
+                        const float v1 = (c0 < loc_m && ok1) ? round_bf16(acc[bt][2]) : -INFINITY;
                         const int32_t i1 = (c0 < loc_m && ok1) ? r1 : 0x7FFFFFFF;
                         if (common::topk_better(v1, i1, bv, bi)) {
                             bv = v1;
@@ -264,9 +264,9 @@ s8tc_q6k_topk_wide_kernel(const uint8_t* __restrict__ w_tiles, int cols, int val
                         }
                     }
                     {
-                        float bv = (c1 < loc_m && ok0) ? acc[bt][1] : -INFINITY;
+                        float bv = (c1 < loc_m && ok0) ? round_bf16(acc[bt][1]) : -INFINITY;
                         int32_t bi = (c1 < loc_m && ok0) ? r0 : 0x7FFFFFFF;
-                        const float v1 = (c1 < loc_m && ok1) ? acc[bt][3] : -INFINITY;
+                        const float v1 = (c1 < loc_m && ok1) ? round_bf16(acc[bt][3]) : -INFINITY;
                         const int32_t i1 = (c1 < loc_m && ok1) ? r1 : 0x7FFFFFFF;
                         if (common::topk_better(v1, i1, bv, bi)) {
                             bv = v1;

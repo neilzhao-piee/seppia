@@ -45,8 +45,8 @@ inline int pick_wave_split_k(int row_tiles, int n_blks, int max_sk, int eff_sms)
     return cap;
 }
 
-__host__ __device__ constexpr bool m1_use_dp4a(weights::DenseFormat fmt) noexcept {
-    return fmt == weights::DenseFormat::q8_0;
+__host__ __device__ constexpr bool m1_use_dp4a(weights::DenseFormat /*fmt*/) noexcept {
+    return false;
 }
 
 template <l2::Evict E>

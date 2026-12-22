@@ -211,10 +211,11 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
         if (tid == 0) smem[0] = rsqrtf(w / static_cast<float>(head_dim) + eps);
     }
     __syncthreads();
-    const float inv = smem[0] * post_scale;
+    const float inv_rms = smem[0];
 
     for (int d = tid; d < head_dim; d += k_nt) {
-        s_rot[d] = __bfloat162float(src[d]) * inv * (norm_w != nullptr ? norm_w[d] : 1.0f);
+        const float w = (norm_w != nullptr ? norm_w[d] : 1.0f) * post_scale;
+        s_rot[d] = __bfloat162float(__float2bfloat16_rn(__bfloat162float(src[d]) * inv_rms * w));
     }
     __syncthreads();
 

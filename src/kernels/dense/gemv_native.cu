@@ -307,6 +307,9 @@ gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
     __syncthreads();
 
     auto total = [&](int r, int m) {
+        if constexpr (SplitK == 4) {
+            return (cs[0][m][r] + cs[1][m][r]) + (cs[2][m][r] + cs[3][m][r]);
+        }
         float s = 0.0f;
 #pragma unroll
         for (int k = 0; k < SplitK; ++k) s += cs[k][m][r];
@@ -683,7 +686,8 @@ void launch_gemv_native(const weights::Dense& w, const gpu::Facts& facts, const 
 
     auto run_mma = [&]() {
         const int blocks_x = (rows + 15) / 16;
-        if constexpr ((K == 2048 && SplitK == 4) || (K == 8192 && SplitK == 8)) {
+        if constexpr (k_f != weights::DenseFormat::bf16 &&
+                      ((K == 2048 && SplitK == 4) || (K == 8192 && SplitK == 8))) {
             if (facts.sms > 0 && blocks_x * SplitK < facts.sms) {
                 launch_mma_sk<k_f, K, k_m, 16, Uq, E, Gather, k_evict>(rows, use_pdl, stream, wp,
                                                                        sc, epi, rm);
@@ -694,7 +698,8 @@ void launch_gemv_native(const weights::Dense& w, const gpu::Facts& facts, const 
                                                                    epi, rm);
     };
     if constexpr (k_m == 1 && Block > 0) {
-        const bool force_tc = (paths.dense_m1 == gpu::DenseM1Path::tensor_core);
+        const bool force_tc =
+            (k_f == weights::DenseFormat::bf16) || (paths.dense_m1 == gpu::DenseM1Path::tensor_core);
         const bool use_tc = (k_f == weights::DenseFormat::int8)
                                 ? prefer_int8_m1_tc(facts, paths, AllowInt8TcHint)
                                 : force_tc;
@@ -752,26 +757,11 @@ void launch_gemv_native(const weights::Dense& w, const gpu::Facts& facts, const 
         }
         launch_vec<k_f, K, k_m, k_t, Block, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc, epi,
                                                                 rm);
-    } else if constexpr (k_m == 1 && K == 8192 && E::k_inputs == 1) {
+    } else if constexpr (k_m == 1 && K == 8192 && E::k_inputs == 1 &&
+                         k_f != weights::DenseFormat::bf16) {
         if (rows >= 32 && rows <= 512) {
             launch_row_wide<k_f, 8192, 1, 256, E, Gather, k_evict>(rows, use_pdl, stream, wp, sc,
                                                                    epi, rm);
-            return;
-        }
-        run_mma();
-    } else if constexpr (k_m >= 2 && k_m <= 4 && k_f == weights::DenseFormat::bf16 &&
-                         E::k_inputs == 1 && E::k_scatter && (K == 2048 || K == 8192)) {
-        if (rows >= 32 && rows <= 512) {
-            if constexpr (K == 8192) {
-                launch_row_wide<k_f, 8192, k_m, 256, E, Gather, k_evict>(rows, use_pdl, stream, wp,
-                                                                         sc, epi, rm);
-            } else if (rows <= 256) {
-                launch_row_wide<k_f, 2048, k_m, 256, E, Gather, k_evict>(rows, use_pdl, stream, wp,
-                                                                         sc, epi, rm);
-            } else {
-                launch_row_wide<k_f, 2048, k_m, 128, E, Gather, k_evict>(rows, use_pdl, stream, wp,
-                                                                         sc, epi, rm);
-            }
             return;
         }
         run_mma();

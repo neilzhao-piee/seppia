@@ -452,7 +452,8 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, std::size_t 
         return st == CUBLAS_STATUS_SUCCESS && found > 0;
     };
     if (g.ab_type == CUDA_R_16BF) {
-        set_reduction(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
+        set_workspace(0);
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
     }
     entry.found = query_heuristic();
     if (!entry.found && ada_fp8_no_splitk) {
@@ -464,8 +465,8 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, std::size_t 
                                "Ada FP8 GEMM fell back to split-K cuBLASLt heuristic");
         }
     } else if (!entry.found && g.ab_type == CUDA_R_16BF) {
-        set_workspace(0);
-        set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
+        set_workspace(ws_bytes);
+        set_reduction(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
         entry.found = query_heuristic();
         if (!entry.found) {
             set_workspace(ws_bytes);

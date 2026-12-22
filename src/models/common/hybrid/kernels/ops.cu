@@ -323,6 +323,12 @@ hc_post_combine_vec8_kernel(Bf16x8* __restrict__ hc_state, const float4* __restr
                     }
                 }
             }
+            const __nv_bfloat162 r0 = __floats2bfloat162_rn(b0.x, b0.y);
+            const __nv_bfloat162 r1 = __floats2bfloat162_rn(b0.z, b0.w);
+            const __nv_bfloat162 r2 = __floats2bfloat162_rn(b1.x, b1.y);
+            const __nv_bfloat162 r3 = __floats2bfloat162_rn(b1.z, b1.w);
+            b0 = make_float4(__low2float(r0), __high2float(r0), __low2float(r1), __high2float(r1));
+            b1 = make_float4(__low2float(r2), __high2float(r2), __low2float(r3), __high2float(r3));
         } else if constexpr (BlockIsF32) {
             const std::size_t f4_off = blk_vec_off * 2;
             b0 = pdl_load_gpu_relaxed_f32x4(block_f32 + f4_off);
@@ -459,6 +465,7 @@ hc_post_combine_scalar_kernel(__nv_bfloat16* __restrict__ hc_state,
                     blk += block_f32[static_cast<std::size_t>(slot_base + k) * hidden + d];
                 }
             }
+            blk = __bfloat162float(__float2bfloat16_rn(blk));
         } else {
             blk = BlockIsF32 ? block_f32[blk_row + d] : __bfloat162float(block_bf16[blk_row + d]);
         }

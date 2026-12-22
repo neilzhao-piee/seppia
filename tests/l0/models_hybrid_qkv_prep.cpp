@@ -639,6 +639,116 @@ void test_negative_block_table_sentinel(const GpuContext& ctx, Rng& rng) {
     std::printf("PASS qsa_qkv_prep_negative_block_table_sentinel\n");
 }
 
+void test_qsa_qkv_prep_solo_vs_slots_bit_exact(const GpuContext& ctx, Rng& rng) {
+    constexpr int k_head_dim = 256;
+    constexpr int k_rot_dim = 64;
+    constexpr int k_q_heads = 16;
+    constexpr int k_kv_heads = 2;
+    constexpr int k_pos = 47;
+    constexpr int k_max_pages = 8;
+    constexpr float k_eps = 1e-6f;
+    constexpr float k_theta = 1000000.0f;
+
+    const int qg_stride = k_q_heads * 2 * k_head_dim;
+    const int kv_stride = k_kv_heads * k_head_dim;
+    const auto h_qg = to_bf16(randn_bf16(rng, sz(qg_stride), 0.7));
+    const auto h_k = to_bf16(randn_bf16(rng, sz(kv_stride), 0.7));
+    const auto h_v = to_bf16(randn_bf16(rng, sz(kv_stride), 0.7));
+    const auto h_qw = rand_uniform_vec(rng, k_head_dim, 0.5, 1.5);
+    const auto h_kw = rand_uniform_vec(rng, k_head_dim, 0.5, 1.5);
+
+    std::vector<uint16_t> qg_b(sz(4, qg_stride), 0u);
+    std::vector<uint16_t> k_b(sz(4, kv_stride), 0u);
+    std::vector<uint16_t> v_b(sz(4, kv_stride), 0u);
+    for (int r = 0; r < 2; ++r) {
+        std::copy(h_qg.begin(), h_qg.end(), qg_b.begin() + r * qg_stride);
+        std::copy(h_k.begin(), h_k.end(), k_b.begin() + r * kv_stride);
+        std::copy(h_v.begin(), h_v.end(), v_b.begin() + r * kv_stride);
+    }
+
+    DeviceArray<uint16_t> d_qg_s(h_qg), d_k_s(h_k), d_v_s(h_v);
+    DeviceArray<uint16_t> d_qg_b(qg_b), d_k_b(k_b), d_v_b(v_b);
+    DeviceArray<float> d_qw(h_qw), d_kw(h_kw);
+    DeviceArray<uint16_t> d_q_s(sz(k_q_heads, k_head_dim));
+    DeviceArray<uint16_t> d_q_b(sz(4, k_q_heads, k_head_dim));
+
+    const std::size_t k_pb =
+        attn::gqa_k_bytes(kv::Format::fp8, attn::k_kv_page_tokens, k_kv_heads, k_head_dim);
+    const std::size_t v_pb =
+        attn::gqa_v_bytes(kv::Format::fp8, attn::k_kv_page_tokens, k_kv_heads, k_head_dim);
+    const std::size_t a_pb =
+        attn::gqa_aux_bytes(kv::Format::fp8, attn::k_kv_page_tokens, k_kv_heads, k_head_dim);
+    DeviceArray<uint8_t> kc_s(k_pb * 4), vc_s(v_pb * 4), ac_s(a_pb * 4);
+    DeviceArray<uint8_t> kc_b(k_pb * 4), vc_b(v_pb * 4), ac_b(a_pb * 4);
+    kc_s.zero(ctx.stream.get());
+    vc_s.zero(ctx.stream.get());
+    ac_s.zero(ctx.stream.get());
+    kc_b.zero(ctx.stream.get());
+    vc_b.zero(ctx.stream.get());
+    ac_b.zero(ctx.stream.get());
+
+    std::vector<int32_t> bt(sz(2, k_max_pages), -1);
+    for (int p = 0; p < 4; ++p) {
+        bt[sz(p)] = p;
+        bt[sz(k_max_pages + p)] = p;
+    }
+    DeviceArray<int32_t> d_bt(bt);
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{k_pos, k_pos});
+
+    const hops::QsaDirectKvStore st_s{
+        .k_cache = kc_s.get(), .v_cache = vc_s.get(), .aux_cache = ac_s.get(),
+        .kv_fmt = kv::Format::fp8, .kv_pos0 = 0, .kv_pos_dev = d_pos.get(),
+        .block_tables = d_bt.get(), .max_pages_per_slot = k_max_pages,
+        .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+        .v_page_stride_bytes = static_cast<int64_t>(v_pb),
+        .aux_page_stride_bytes = static_cast<int64_t>(a_pb),
+    };
+    hops::qsa_qkv_prep_bf16(
+        reinterpret_cast<const __nv_bfloat16*>(d_qg_s.get()), qg_stride,
+        reinterpret_cast<const __nv_bfloat16*>(d_k_s.get()), kv_stride,
+        reinterpret_cast<const __nv_bfloat16*>(d_v_s.get()), kv_stride, d_qw.get(), d_kw.get(),
+        reinterpret_cast<__nv_bfloat16*>(d_q_s.get()), nullptr, nullptr, 1, k_q_heads, k_kv_heads,
+        k_head_dim, k_rot_dim, k_eps, k_theta, 0, d_pos.get() + 1, true, ctx.stream.get(), nullptr,
+        &st_s);
+
+    std::vector<kernels::SlotInput> slots(4);
+    for (int i = 0; i < 4; ++i) {
+        slots[sz(i)].slot_id = (i < 2) ? i : -1;
+        slots[sz(i)].seq_tokens = k_pos;
+        slots[sz(i)].offset_rows = i;
+        slots[sz(i)].draft_tokens = 0;
+        slots[sz(i)].new_logical_page = -1;
+        slots[sz(i)].new_page_id = -1;
+    }
+    DeviceArray<kernels::SlotInput> d_slots(slots);
+    const hops::QsaDirectKvStore st_b{
+        .k_cache = kc_b.get(), .v_cache = vc_b.get(), .aux_cache = ac_b.get(),
+        .kv_fmt = kv::Format::fp8, .block_tables = d_bt.get(), .max_pages_per_slot = k_max_pages,
+        .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+        .v_page_stride_bytes = static_cast<int64_t>(v_pb),
+        .aux_page_stride_bytes = static_cast<int64_t>(a_pb),
+    };
+    hops::qsa_qkv_prep_slots_bf16(
+        reinterpret_cast<const __nv_bfloat16*>(d_qg_b.get()), qg_stride,
+        reinterpret_cast<const __nv_bfloat16*>(d_k_b.get()), kv_stride,
+        reinterpret_cast<const __nv_bfloat16*>(d_v_b.get()), kv_stride, d_qw.get(), d_kw.get(),
+        reinterpret_cast<__nv_bfloat16*>(d_q_b.get()), nullptr, nullptr, d_slots.get(), 4, 4,
+        k_q_heads, k_kv_heads, k_head_dim, k_rot_dim, k_eps, k_theta, true, ctx.stream.get(),
+        &st_b);
+    ctx.sync();
+
+    const auto h_qs = d_q_s.download();
+    const auto h_qb = d_q_b.download();
+    SEPPIA_TEST_EQ(
+        std::memcmp(h_qs.data(), h_qb.data(), h_qs.size() * sizeof(uint16_t)), 0);
+    SEPPIA_TEST_EQ(
+        std::memcmp(h_qs.data(), h_qb.data() + h_qs.size(), h_qs.size() * sizeof(uint16_t)), 0);
+    SEPPIA_TEST_CHECK(kc_s.download() == kc_b.download());
+    SEPPIA_TEST_CHECK(vc_s.download() == vc_b.download());
+    SEPPIA_TEST_CHECK(ac_s.download() == ac_b.download());
+    std::printf("PASS qsa_qkv_prep_solo_vs_slots_bit_exact\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -655,5 +765,6 @@ int main(int argc, char** argv) {
         test_inplace_graph_and_vram_leak(ctx, rng);
         test_interleaved_rope_qscale_warp_parity(ctx, rng);
         test_negative_block_table_sentinel(ctx, rng);
+        test_qsa_qkv_prep_solo_vs_slots_bit_exact(ctx, rng);
     });
 }

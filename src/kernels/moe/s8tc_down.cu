@@ -666,25 +666,13 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
         const std::size_t cnt_need = static_cast<std::size_t>(n_tiles) * sizeof(uint32_t);
         const bool has_cnt = (ws.counters != nullptr) && (ws.counter_bytes >= cnt_need);
         const int eff_sms = policy.sms > 0 ? policy.sms : 128;
-        const int n_sb = shape.inter >> 8;
-        const bool split_k = (shape.top_k >= 2) && (shape.top_k <= 8) && (n_sb >= 2) &&
-                             (n_tiles < eff_sms * 2);
-        const bool split_u = !split_k && (shape.top_k > 8) && (n_tiles < eff_sms * 2) && has_cnt &&
+        const bool split_u = (shape.top_k > 8) && (n_tiles < eff_sms * 2) && has_cnt &&
                              (ws.scratch != nullptr) && (ws.scratch_bytes >= split_u_bytes);
-        const std::size_t dyn_smem =
-            split_k ? (16u * static_cast<std::size_t>((n_sb + 1) >> 1) * 8u * 40u)
-                    : (8u * static_cast<std::size_t>(shape.inter >> 5) * 40u);
+        const std::size_t dyn_smem = 8u * static_cast<std::size_t>(shape.inter >> 5) * 40u;
         float* split_p = split_u ? static_cast<float*>(ws.scratch) : nullptr;
         dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
             constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
-            if (split_k) {
-                constexpr auto k_fn = moe_down_s8tc_m1_kernel<k_fmt, false, true, k_ev>;
-                if (dyn_smem > 0) set_dynamic_smem_once(k_fn, dyn_smem, true);
-                CUDA_CHECK(pdl_launch(k_fn, dim3(static_cast<unsigned>(n_tiles), 1u), dim3(512),
-                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w,
-                                      shape.hidden, shape.inter, shape.top_k, conv_w, conv_state,
-                                      out_f32, conv_hist_f32, nullptr, nullptr));
-            } else if (split_u) {
+            if (split_u) {
                 constexpr auto k_fn = moe_down_s8tc_m1_kernel<k_fmt, true, false, k_ev>;
                 if (dyn_smem > 0) set_dynamic_smem_once(k_fn, dyn_smem, true);
                 CUDA_CHECK(pdl_launch(k_fn, dim3(static_cast<unsigned>(n_tiles), 2u), dim3(256),

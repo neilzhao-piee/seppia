@@ -427,7 +427,6 @@ constexpr std::size_t s8tc_matrix_bytes(weights::DenseFormat fmt, int rows, int 
 
 enum class S8tcPath : uint8_t {
     none = 0,
-    q8_m1_4r,
     splitk_bt1_m1,
     splitk_bt1,
     splitk_bt2,

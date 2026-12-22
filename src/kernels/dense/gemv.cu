@@ -52,7 +52,6 @@ gemv_native_mma_wide_kernel(const uint8_t* __restrict__ w0, const float* __restr
     constexpr int k_span = 4 * k_cpl;
     constexpr int k_unit = k_warps * k_span;
     constexpr std::size_t k_elem_bytes = (Fmt != weights::DenseFormat::bf16) ? 1 : 2;
-    constexpr std::size_t k_unit_bytes = static_cast<std::size_t>(k_unit) * k_elem_bytes;
     __shared__ float cs[k_warps][8][17];
     __shared__ uint32_t s_last;
 
@@ -69,6 +68,9 @@ gemv_native_mma_wide_kernel(const uint8_t* __restrict__ w0, const float* __restr
     const int total_units = cols / k_unit;
     const int u_beg = (total_units * sk) / split_k;
     const int u_end = (total_units * (sk + 1)) / split_k;
+    const int n_steps = u_end - u_beg;
+    const std::size_t step_elems = static_cast<std::size_t>(k_span);
+    const std::size_t step_bytes = step_elems * k_elem_bytes;
 
     const int ra = r0 + g;
     const int rb = r0 + g + 8;
@@ -79,7 +81,9 @@ gemv_native_mma_wide_kernel(const uint8_t* __restrict__ w0, const float* __restr
     const int wrb = lb ? (has_rm ? ld_ro_weight_i32(row_map + rb) : rb) : 0;
 
     const std::size_t row_bytes = static_cast<std::size_t>(cols) * k_elem_bytes;
-    const std::size_t warp_c0 = static_cast<std::size_t>(warp * k_span + t * k_cpl);
+    const std::size_t warp_c0 =
+        static_cast<std::size_t>(u_beg * k_warps + warp * n_steps) * k_span +
+        static_cast<std::size_t>(t * k_cpl);
     const uint8_t* wa_base = w0 + static_cast<std::size_t>(wra) * row_bytes + warp_c0 * k_elem_bytes;
     const uint8_t* wb_base = w0 + static_cast<std::size_t>(wrb) * row_bytes + warp_c0 * k_elem_bytes;
     const uint64_t wpol = l2::policy<Evict>();
@@ -115,11 +119,11 @@ gemv_native_mma_wide_kernel(const uint8_t* __restrict__ w0, const float* __restr
                 mma_m16n8k16_bf16(c[mb], af1, x0.z, x0.w);
             }
         };
-        int u = u_beg;
+        int s = 0;
 #pragma unroll 1
-        for (; u + 1 < u_end; u += 2) {
-            const std::size_t off0 = static_cast<std::size_t>(u) * k_unit_bytes;
-            const std::size_t off1 = off0 + k_unit_bytes;
+        for (; s + 1 < n_steps; s += 2) {
+            const std::size_t off0 = static_cast<std::size_t>(s) * step_bytes;
+            const std::size_t off1 = off0 + step_bytes;
             const uint4 a0 = ld_stream_256b_pred<Evict>(wa_base + off0, la, wpol);
             const uint4 b0 = ld_stream_256b_pred<Evict>(wb_base + off0, lb, wpol);
             const uint4 a1 = ld_stream_256b_pred<Evict>(wa_base + off1, la, wpol);
@@ -128,26 +132,26 @@ gemv_native_mma_wide_kernel(const uint8_t* __restrict__ w0, const float* __restr
                 pdl_wait_fenced(zero_opaque);
                 waited = true;
             }
-            const std::size_t xoff0 = static_cast<std::size_t>(u) * k_unit;
+            const std::size_t xoff0 = static_cast<std::size_t>(s) * step_elems;
             step_bf16(a0, b0, xoff0);
-            step_bf16(a1, b1, xoff0 + k_unit);
+            step_bf16(a1, b1, xoff0 + step_elems);
         }
-        if (u < u_end) {
-            const std::size_t off0 = static_cast<std::size_t>(u) * k_unit_bytes;
+        if (s < n_steps) {
+            const std::size_t off0 = static_cast<std::size_t>(s) * step_bytes;
             const uint4 a0 = ld_stream_256b_pred<Evict>(wa_base + off0, la, wpol);
             const uint4 b0 = ld_stream_256b_pred<Evict>(wb_base + off0, lb, wpol);
             if (!waited) {
                 pdl_wait_fenced(zero_opaque);
                 waited = true;
             }
-            step_bf16(a0, b0, static_cast<std::size_t>(u) * k_unit);
+            step_bf16(a0, b0, static_cast<std::size_t>(s) * step_elems);
         }
     } else {
         auto lo = [](uint32_t w) { return i8_sm_lo_to_bf16x2(w); };
         auto hi = [](uint32_t w) { return i8_sm_hi_to_bf16x2(w); };
 #pragma unroll 1
-        for (int u = u_beg; u < u_end; ++u) {
-            const std::size_t off = static_cast<std::size_t>(u) * k_unit;
+        for (int s = 0; s < n_steps; ++s) {
+            const std::size_t off = static_cast<std::size_t>(s) * step_elems;
             const uint4 a0 = ld_stream_256b_pred<Evict>(wa_base + off, la, wpol);
             const uint4 b0 = ld_stream_256b_pred<Evict>(wb_base + off, lb, wpol);
             if (!waited) {
@@ -353,14 +357,8 @@ void dispatch_native_mma_wide(const weights::Dense& w, const void* x_bf16, int m
     int split_k = 1;
     int warps = 4;
     if (w.format == weights::DenseFormat::bf16) {
-        const int sk8 = pick_bf16_split_k(w.rows, w.cols, m_blocks, target_sms, 8);
-        if (sk8 > 1) {
-            split_k = sk8;
-            warps = 8;
-        } else if (row_tiles < target_sms) {
-            split_k = pick_bf16_split_k(w.rows, w.cols, m_blocks, target_sms, 4);
-            warps = 4;
-        }
+        split_k = 1;
+        warps = (w.cols == 8192 || w.cols == 10240) ? 8 : 4;
     } else {
         const int sk4 =
             pick_native_wide_split_k(w.rows, w.cols, m_blocks, w.format, target_sms, 4);
@@ -666,8 +664,6 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         return;
     }
     const bool specialized_k = is_specialized_native_k(k);
-    const bool bf16_row_wide = (w.format == weights::DenseFormat::bf16) && (m <= 4) &&
-                               (k == 2048 || k == 8192) && w.rows >= 32 && w.rows <= 512;
     if (!specialized_k && m >= 1 && m <= k_max_decode_m &&
         w.layout == weights::DenseLayout::row_major && k >= 256 && (k & 255) == 0) {
         const int row_tiles = (w.rows + 15) / 16;
@@ -701,36 +697,27 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         return;
     }
     if (m >= 2 && m <= k_max_decode_m && w.layout == weights::DenseLayout::row_major &&
-        k != 3072 && !bf16_row_wide) {
+        k != 3072 && w.format != weights::DenseFormat::bf16) {
         const int row_tiles = (w.rows + 15) / 16;
         const int target_sms = (facts.sms > 0) ? facts.sms : 128;
         if (row_tiles < target_sms) {
             const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
             const bool use_l2 =
                 (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-            if (w.format == weights::DenseFormat::bf16) {
-                const int sk4 = pick_bf16_fused_split_k(w.rows, k, target_sms);
-                if (sk4 > 1) {
-                    launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl,
-                                                     use_l2, stream, epi);
-                    return;
-                }
-            } else {
-                const int sk4 = pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 4);
-                const int sk2 =
-                    (sk4 == 0 || row_tiles * sk4 < target_sms)
-                        ? pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 2)
-                        : 0;
-                if (sk2 > sk4 && sk2 > 1) {
-                    launch_native_mma_gemv_splitk<2>(w, x_bf16, m, sk2, out_f32, out_bf16, use_pdl,
-                                                     use_l2, stream, epi);
-                    return;
-                }
-                if (sk4 > 1) {
-                    launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl,
-                                                     use_l2, stream, epi);
-                    return;
-                }
+            const int sk4 = pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 4);
+            const int sk2 =
+                (sk4 == 0 || row_tiles * sk4 < target_sms)
+                    ? pick_native_mma_split_k(w.rows, k, 1, w.format, target_sms, 2)
+                    : 0;
+            if (sk2 > sk4 && sk2 > 1) {
+                launch_native_mma_gemv_splitk<2>(w, x_bf16, m, sk2, out_f32, out_bf16, use_pdl,
+                                                 use_l2, stream, epi);
+                return;
+            }
+            if (sk4 > 1) {
+                launch_native_mma_gemv_splitk<4>(w, x_bf16, m, sk4, out_f32, out_bf16, use_pdl,
+                                                 use_l2, stream, epi);
+                return;
             }
         }
     }
