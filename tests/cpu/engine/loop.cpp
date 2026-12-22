@@ -5263,6 +5263,38 @@ void test_loop_two_conversations_exceed_kv_pool_no_livelock() {
         ks_solo.free_pages = 12;
         SEPPIA_TEST_CHECK(plan::can_admit(ks_solo, 16, 192, 0, 0.92, 0, 500));
         SEPPIA_TEST_CHECK(!plan::can_admit(ks_solo, 16, 208, 0, 0.92, 0, 500));
+        SEPPIA_TEST_CHECK(plan::can_admit(ks_solo, 16, 192, 0, 0.92, -5, -5));
+        SEPPIA_TEST_CHECK(!plan::can_admit(ks_solo, 16, std::numeric_limits<int>::max(), 256, 0.92,
+                                           std::numeric_limits<int>::max(),
+                                           std::numeric_limits<int>::max()));
+
+        KvPool pool(KvPoolConfig{
+            .page_tokens = 16,
+            .min_prefix_align_tokens = 16,
+            .max_slots = 2,
+            .reserved_max_pages = 8,
+            .mapped_pages = 8,
+            .branch_mode = models::BranchMode::any_page,
+            .isolation = tier::CacheIsolation::global,
+            .kv_format = kv::Format::fp8,
+        });
+        const std::vector<int32_t> prefix = make_tokens(500, 48);
+        const int32_t slot0 = pool.admit_slot(1, {}, 3, 0, 0);
+        SEPPIA_TEST_EQ(slot0, 0);
+        (void)pool.seal_pages(slot0, prefix);
+        const std::vector<int32_t> s0_pages = pool.slot_pages(slot0);
+        SEPPIA_TEST_EQ(pool.count_unpinned_pages(s0_pages), 0);
+        pool.release_slot(slot0);
+        SEPPIA_TEST_EQ(pool.count_unpinned_pages(s0_pages), 3);
+        const std::vector<int32_t> mixed_ids = {s0_pages[0], -1, 7, 99, s0_pages[1]};
+        SEPPIA_TEST_EQ(pool.count_unpinned_pages(mixed_ids), 2);
+        const KvMatchResult m = pool.match_prefix(make_tokens(500, 64));
+        SEPPIA_TEST_EQ(pool.count_unpinned_pages(m.page_ids), 3);
+        const int32_t slot1 = pool.admit_slot(2, m, 1, 0, 1);
+        SEPPIA_TEST_EQ(slot1, 1);
+        SEPPIA_TEST_EQ(pool.count_unpinned_pages(m.page_ids), 0);
+        pool.release_slot(slot1);
+        pool.verify_invariants();
     }
 
     {
@@ -5398,12 +5430,14 @@ void test_loop_two_conversations_exceed_kv_pool_no_livelock() {
             }
             return std::chrono::steady_clock::now();
         };
-        int grow_calls_before_a2 = 0;
+        std::atomic<int> grow_calls_before_a2{0};
         runtime.on_prefill = [&](const models::PrefillRequest& req) {
             if (!req.tokens.empty() && req.start_pos == 0 && req.tokens[0] == 2100) {
                 std::unique_lock<std::mutex> lk(sync_mu);
                 if (!conv_b_started) {
-                    grow_calls_before_a2 = runtime.grow_kv_pages_calls.load(std::memory_order_relaxed);
+                    grow_calls_before_a2.store(
+                        runtime.grow_kv_pages_calls.load(std::memory_order_relaxed),
+                        std::memory_order_release);
                     conv_b_started = true;
                     sync_cv.notify_all();
                     sync_cv.wait_for(lk, std::chrono::seconds(2),
@@ -5442,7 +5476,7 @@ void test_loop_two_conversations_exceed_kv_pool_no_livelock() {
         SEPPIA_TEST_EQ(fb.get().finish, FinishReason::length);
         SEPPIA_TEST_EQ(fa2.get().finish, FinishReason::length);
         SEPPIA_TEST_EQ(runtime.grow_kv_pages_calls.load(std::memory_order_relaxed),
-                       grow_calls_before_a2);
+                       grow_calls_before_a2.load(std::memory_order_acquire));
         SEPPIA_TEST_EQ(loop.kv_pool().stats().preemptions, uint64_t{0});
         loop.kv_pool().verify_invariants();
     }
@@ -5484,7 +5518,7 @@ void test_loop_decode_preemption_monotonic_progress_and_cancel() {
 
         std::atomic<int> submitted{0};
         engine::ClockFn clock = [&] {
-            if (submitted.fetch_add(1, std::memory_order_acq_rel) + 1 >= 4) {
+            if (submitted.fetch_add(1, std::memory_order_acq_rel) + 1 == 4) {
                 std::lock_guard<std::mutex> lk(gate_mu);
                 worker_release = true;
                 gate_cv.notify_all();
@@ -5607,6 +5641,95 @@ void test_loop_decode_preemption_monotonic_progress_and_cancel() {
         SEPPIA_TEST_EQ(sa2.finish, FinishReason::cancelled);
         SEPPIA_TEST_EQ(sb.finish, FinishReason::length);
         SEPPIA_TEST_EQ(sb.generated_tokens, 8);
+        loop.clear_caches();
+        const KvPoolStats ks_clear = loop.kv_pool().stats();
+        SEPPIA_TEST_EQ(ks_clear.active_slots, 0);
+        SEPPIA_TEST_EQ(ks_clear.free_pages, ks_clear.mapped_pages);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::any_page;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 2;
+        spec.recommended_max_slots = 2;
+        spec.max_kv_pages = 96;
+        spec.mapped_kv_pages = 96;
+
+        FakeBatchRuntime runtime(spec, 2048);
+        runtime.kv_format_override = kv::Format::fp8;
+        runtime.init_batch_pool({2, 96, 96, 0, 0});
+
+        std::mutex sync_mu;
+        std::condition_variable sync_cv;
+        bool f0_started = false;
+        bool f1_submitted = false;
+        engine::ClockFn clock = [&] {
+            {
+                std::lock_guard<std::mutex> lk(sync_mu);
+                if (f0_started && !f1_submitted) {
+                    f1_submitted = true;
+                    sync_cv.notify_all();
+                }
+            }
+            return std::chrono::steady_clock::now();
+        };
+        runtime.on_prefill = [&](const models::PrefillRequest& req) {
+            if (!req.tokens.empty() && req.start_pos == 0 && req.tokens[0] == 41) {
+                std::unique_lock<std::mutex> lk(sync_mu);
+                if (!f0_started) {
+                    f0_started = true;
+                    sync_cv.notify_all();
+                    sync_cv.wait_for(lk, std::chrono::seconds(2), [&] { return f1_submitted; });
+                }
+            }
+        };
+
+        std::atomic<uint8_t> cancel_survivor{0};
+        std::atomic<bool> saw_preempt{false};
+        std::atomic<const engine::Loop*> loop_ptr{nullptr};
+        runtime.on_step_batch = [&](const models::BatchRequest& batch) {
+            const engine::Loop* lp = loop_ptr.load(std::memory_order_acquire);
+            if (lp != nullptr && batch.slots.size() == 1 &&
+                lp->kv_pool().stats().preemptions >= 1) {
+                saw_preempt.store(true, std::memory_order_release);
+                cancel_survivor.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                                      std::memory_order_release);
+            }
+        };
+
+        engine::LoopConfig cfg{.prefill_chunk_tokens = 256, .min_park_tokens = 256};
+        engine::Loop loop(runtime, nullptr, nullptr, cfg, {}, clock);
+        loop_ptr.store(&loop, std::memory_order_release);
+
+        const std::vector<int32_t> prompt0(320, 41);
+        const std::vector<int32_t> prompt1(320, 42);
+        std::future<GenerateStats> f0 = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = prompt0}, 640, Sampling{.temperature = 0.0f}, {},
+                                 [](std::span<const int32_t>) { return true; },
+                                 CancelToken{&cancel_survivor});
+        });
+        {
+            std::unique_lock<std::mutex> lk(sync_mu);
+            sync_cv.wait_for(lk, std::chrono::seconds(2), [&] { return f0_started; });
+        }
+        std::future<GenerateStats> f1 = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = prompt1}, 640, Sampling{.temperature = 0.0f}, {},
+                                 [](std::span<const int32_t>) { return true; });
+        });
+
+        const bool done0 = f0.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        const bool done1 = f1.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        SEPPIA_TEST_CHECK(done0 && done1);
+        const GenerateStats s0 = f0.get();
+        const GenerateStats s1 = f1.get();
+        SEPPIA_TEST_CHECK(saw_preempt.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(loop.kv_pool().stats().preemptions >= 1);
+        SEPPIA_TEST_EQ(s0.finish, FinishReason::cancelled);
+        SEPPIA_TEST_EQ(s1.finish, FinishReason::length);
+        SEPPIA_TEST_EQ(s1.generated_tokens, 640);
         loop.clear_caches();
         const KvPoolStats ks_clear = loop.kv_pool().stats();
         SEPPIA_TEST_EQ(ks_clear.active_slots, 0);
