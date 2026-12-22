@@ -321,12 +321,17 @@ bool try_pinned_algo(cublasLtHandle_t h, const Descs& d, cublasComputeType_t com
            res.workspaceSize <= ws_bytes;
 }
 
-bool qualifies_for_pinned(const Gemm& g) noexcept {
+bool qualifies_for_pinned(const Gemm& g, int64_t ldw, int64_t ldx, int64_t ldy) noexcept {
     if (!g.trans_w || g.gemm_path != gpu::PrefillGemmPath::pinned_algo || g.k < k_pinned_min_k) {
         return false;
     }
     if (g.ab_type == CUDA_R_8F_E4M3) return g.m >= 128 && g.n >= 256;
-    if (g.ab_type == CUDA_R_16BF && g.cd_type != CUDA_R_16BF) return false;
+    if (g.ab_type == CUDA_R_16BF) {
+        if (g.cd_type != CUDA_R_16BF) return false;
+        if (((g.n | g.k | ldw | ldx | ldy) & 7) != 0) return false;
+    } else if (g.ab_type == CUDA_R_8I) {
+        if (((g.k | ldw | ldx) & 15) != 0 || ((g.n | ldy) & 3) != 0) return false;
+    }
     return g.sms <= 0 || tile_grid_count(g.m, g.n, 128, 128) > static_cast<int64_t>(g.sms / 2);
 }
 
@@ -508,7 +513,7 @@ bool run_gemm(const Gemm& g, Stream stream) {
     const Int8Pin sm86_pin = (cc == 86) ? pick_sm86_int8_pin(g) : Int8Pin{};
     const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
     const bool want_pinned = (g.block_scale == BlockScaleMode::none) && (cc < 120) &&
-                             (qualifies_for_pinned(g) || sm86_pin.valid);
+                             (qualifies_for_pinned(g, ldw, ldx, ldy) || sm86_pin.valid);
     const AlgoKey key{device,
                       g.m,
                       g.n,

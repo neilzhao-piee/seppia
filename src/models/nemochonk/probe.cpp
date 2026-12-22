@@ -265,6 +265,14 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                                               cfg.gdn_conv_k, arch.num_householder);
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = std::max<std::size_t>(std::size_t{64} << 20, fp.bytes_per_slot_state * 2u);
+    fp.graph_overhead_bytes = std::max(fp.graph_overhead_bytes, k_graph_reserve_bytes);
+    if (has_mtp && cfg.hidden > 0) {
+        const std::size_t prefill_chunk =
+            static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512));
+        const std::size_t prefill_taps_bytes =
+            prefill_chunk * std::size_t{6} * static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t);
+        fp.prefill_peak_bytes = vram::sat_add(fp.prefill_peak_bytes, prefill_taps_bytes);
+    }
 
     if (!in.model_path.empty() && cfg.experts > 0) {
         const std::size_t w1_slab =

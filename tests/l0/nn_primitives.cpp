@@ -1096,6 +1096,33 @@ void test_bf16_gemm_odd_m_shapes(Rng& rng, const GpuContext& gpu) {
             SEPPIA_TEST_CHECK(max_abs(got, ref) < 5e-2);
         }
     }
+
+    if (gpu.facts.cc_major == 8 && (gpu.facts.cc_minor == 6 || gpu.facts.cc_minor == 9)) {
+        {
+            constexpr int m = 512, n = 5252, k = 3072;
+            DeviceArray<__nv_bfloat16> dx(std::size_t(m) * k);
+            DeviceArray<__nv_bfloat16> dw(std::size_t(n) * k);
+            DeviceArray<__nv_bfloat16> dy(std::size_t(m) * n);
+            perf::state().reset();
+            kernels::blas::bf16_gemm(dx.get(), k, dw.get(), k, dy.get(), n, false, m, n, k,
+                                     workspace.data(), workspace.bytes(), gpu.stream.get(),
+                                     gpu::PrefillGemmPath::pinned_algo, gpu.facts.sms);
+            gpu.sync();
+            SEPPIA_TEST_EQ(perf::state().prefill_gemm_pin.format(), std::string("N/A"));
+        }
+        {
+            constexpr int m = 512, n = 12288, k = 3072;
+            DeviceArray<__nv_bfloat16> dx(std::size_t(m) * k);
+            DeviceArray<__nv_bfloat16> dw(std::size_t(n) * k);
+            DeviceArray<__nv_bfloat16> dy(std::size_t(m) * n);
+            perf::state().reset();
+            kernels::blas::bf16_gemm(dx.get(), k, dw.get(), k, dy.get(), n, false, m, n, k,
+                                     workspace.data(), workspace.bytes(), gpu.stream.get(),
+                                     gpu::PrefillGemmPath::pinned_algo, gpu.facts.sms);
+            gpu.sync();
+            SEPPIA_TEST_EQ(perf::state().prefill_gemm_pin.format(), std::string("ON"));
+        }
+    }
 }
 
 void test_large_int8_linear(Rng& rng, const GpuContext& gpu) {
