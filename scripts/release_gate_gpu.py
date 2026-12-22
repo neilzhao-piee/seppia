@@ -194,6 +194,8 @@ LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
 VISION_PREFIX_SEGMENTS: frozenset[str] = frozenset(
     {"visual", "vision_tower", "vision_model", "mm_projector", "multi_modal_projector"}
 )
+DRAFTER_PREFIX_SEGMENTS: frozenset[str] = frozenset({"mtp", "dspark", "draft", "drafter", "eagle"})
+NON_LANGUAGE_PREFIX_SEGMENTS: frozenset[str] = VISION_PREFIX_SEGMENTS | DRAFTER_PREFIX_SEGMENTS
 REMOTE_FS_TYPES: frozenset[str] = frozenset(
     {"nfs", "nfs4", "cifs", "smb", "smb3", "smbfs", "ceph", "lustre", "glusterfs", "9p", "virtiofs", "fuse"}
 )
@@ -598,7 +600,14 @@ def evaluate_case_floors(
         failures.append(f"{case_id}: non-zero perf warnings: {warns}")
 
     if "decode_graph" in metrics:
-        _check_graph_gate("decode_graph", metrics["decode_graph"], failures, case_id, required=True)
+        spec_covers_decode = _is_graph_ok(metrics.get("spec_graph"), required=True)
+        _check_graph_gate(
+            "decode_graph",
+            metrics["decode_graph"],
+            failures,
+            case_id,
+            required=not spec_covers_decode,
+        )
     if "spec_graph" in metrics:
         _check_graph_gate(
             "spec_graph",
@@ -930,7 +939,7 @@ def _is_language_q_proj_key(key: str) -> bool:
     ):
         return False
     segments = set(key.split("."))
-    return not bool(segments & VISION_PREFIX_SEGMENTS)
+    return not bool(segments & NON_LANGUAGE_PREFIX_SEGMENTS)
 
 
 def _q_proj_sort_key(key: str) -> tuple[int, int, str]:
@@ -1671,6 +1680,10 @@ def _run_case(
                     out["truetok_core_score"] = float(m_tt.group(1))
             if with_nsys:
                 trace_prefix = Path(tmp_s) / "e1_nsys"
+                nsys_env = dict(os.environ)
+                tmpdir_val = nsys_env.get("TMPDIR")
+                if tmpdir_val:
+                    Path(tmpdir_val).mkdir(parents=True, exist_ok=True)
                 nsys_p = subprocess.run(
                     [
                         str(ROOT / "scripts" / "profile_nsys.sh"),
@@ -1681,11 +1694,12 @@ def _run_case(
                         str(manifest["qwen4_iq4xs"]),
                         "--drafter", "dflash2",
                         "--drafter-path", str(manifest["qwen4_dflash2"]),
-                        "--suite", "smoke",
+                        "--suite", "chat",
                         "--limit", "1",
                         "--runs", "1",
                     ],
                     cwd=ROOT,
+                    env=nsys_env,
                     capture_output=True,
                     text=True,
                 )

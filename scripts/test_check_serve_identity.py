@@ -519,6 +519,38 @@ def test_concurrency_serialization_and_strict_perf() -> None:
             "--strict-perf", "--expect-mega-graph", "--expect-l2-persist",
         ])
         assert rc_ok == 0
+
+        # Grammar-constrained mega_graph=ON(...,partial=constraint) is lawful; other partial= fails
+        fails_ok: list[str] = []
+        assert csi._check_strict_perf(
+            {
+                "perf_gates": {
+                    "decode_graph": "ON(replays=8)",
+                    "spec_graph": "ON(replays=16)",
+                    "mega_graph": "ON(replays=27,partial=constraint)",
+                    "l2_persist": "ON",
+                    "fallback_notes": [],
+                }
+            },
+            expect_mega_graph=True,
+            expect_l2_persist=True,
+            failures=fails_ok,
+        ), fails_ok
+        fails_bad: list[str] = []
+        assert not csi._check_strict_perf(
+            {
+                "perf_gates": {
+                    "decode_graph": "ON(replays=8)",
+                    "spec_graph": "ON(replays=16,partial=cudaErrorMemoryAllocation)",
+                    "mega_graph": "ON(replays=27,partial=fallback)",
+                    "fallback_notes": [],
+                }
+            },
+            expect_mega_graph=True,
+            expect_l2_persist=False,
+            failures=fails_bad,
+        )
+        assert len(fails_bad) == 2, fails_bad
     finally:
         for s in (srv_s1, srv_slow, srv_warn, srv_ok):
             s.shutdown()

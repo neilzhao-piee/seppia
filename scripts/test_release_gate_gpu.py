@@ -1322,6 +1322,64 @@ class ReleaseGateGpuTests(unittest.TestCase):
             self.assertAlmostEqual(res["post_c4_c2_accept_rate"], 1.72, places=2)
             self.assertEqual(gate.evaluate_case_floors("C2_batch_matrix_nemochonk", res), [])
 
+    def test_v083_harness_fixes_mtp_qproj_spec_decode_na_and_e1_single_prompt(self) -> None:
+        # 1. detect_q_proj_target skips mtp.* and dspark.* keys
+        self.assertFalse(gate._is_language_q_proj_key("mtp.layers.0.self_attn.q_proj.weight"))
+        self.assertFalse(gate._is_language_q_proj_key("dspark.layers.0.self_attn.q_proj.weight"))
+        self.assertTrue(
+            gate._is_language_q_proj_key("model.language_model.layers.11.self_attn.q_proj.weight")
+        )
+
+        # 2. decode_graph=N/A is accepted when spec_graph=ON (still fails when spec_graph=N/A or decode_graph=OFF)
+        spec_only = {
+            "decode_graph": "N/A",
+            "spec_graph": "ON(replays=16)",
+            "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_case_floors("A3_kv_seal2_1m", spec_only), [])
+        bad_off = dict(spec_only, decode_graph="OFF(cudaErrorMemoryAllocation)")
+        self.assertTrue(any("decode_graph" in f for f in gate.evaluate_case_floors("A3_kv_seal2_1m", bad_off)))
+        bad_both_na = {"decode_graph": "N/A", "spec_graph": "N/A", "perf_warns": []}
+        self.assertTrue(any("decode_graph" in f for f in gate.evaluate_case_floors("A3_kv_seal2_1m", bad_both_na)))
+
+        # 3. E1 with_nsys uses single-prompt --suite chat --limit 1 and ensures TMPDIR exists
+        e1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "E1_mem_leak_and_quality")
+        seen_cmds: list[list[str]] = []
+        with tempfile.TemporaryDirectory(prefix="seppia_test_e1_") as tmp_s:
+            tmp = Path(tmp_s)
+            missing_tmpdir = tmp / "nested_tmpdir"
+
+            def fake_run(cmd: list[str], **_kw):
+                seen_cmds.append(list(cmd))
+                if any("profile_mem.py" in str(a) for a in cmd):
+                    out_p = Path(cmd[cmd.index("--json") + 1])
+                    out_p.write_text(
+                        json.dumps({"runs": [{"vram_leak_mb": 0.0, "orphan_count": 0, "peak_fds": 10}]}),
+                        encoding="utf-8",
+                    )
+                elif any("profile_nsys.sh" in str(a) for a in cmd):
+                    self.assertTrue(missing_tmpdir.is_dir())
+                    prefix = Path(cmd[cmd.index("-o") + 1])
+                    Path(f"{prefix}.sqlite").write_bytes(b"sqlite")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.dict(gate.os.environ, {"TMPDIR": str(missing_tmpdir)}),
+                mock.patch.object(gate.subprocess, "run", side_effect=fake_run),
+            ):
+                res = gate._run_case(
+                    e1_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": tmp / "q4.gguf", "qwen4_dflash2": tmp / "df"},
+                    port=19998,
+                    with_nsys=True,
+                    with_truetok=False,
+                )
+            self.assertTrue(res["nsys_checked"])
+            nsys_cmd = next(c for c in seen_cmds if any("profile_nsys.sh" in a for a in c))
+            self.assertIn("--suite", nsys_cmd)
+            self.assertEqual(nsys_cmd[nsys_cmd.index("--suite") + 1], "chat")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

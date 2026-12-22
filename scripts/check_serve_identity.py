@@ -231,6 +231,8 @@ def _check_strict_perf(
     for gname in ("decode_graph", "spec_graph", "mega_graph", "batch_tree", "l2_hints", "l2_persist"):
         val = str(gates.get(gname) or "")
         if "partial=" in val:
+            if gname == "mega_graph" and val.startswith("ON(") and "partial=constraint)" in val:
+                continue
             failures.append(f"strict_perf: {gname}={val!r} dropped partially out of fast path")
             ok = False
     return ok
