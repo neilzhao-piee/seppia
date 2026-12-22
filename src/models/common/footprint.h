@@ -2,6 +2,8 @@
 
 #include "core/checkpoint.h"
 #include "core/math.h"
+#include "core/os.h"
+#include "core/parse.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/weight_layout.h"
@@ -196,6 +198,79 @@ inline bool is_vision_tensor_name(std::string_view name) noexcept {
            name.starts_with("vision_language_adapter.") || name.starts_with("patch_merger.") ||
            name.starts_with("pre_mm_projector_norm.") || name.starts_with("v.") ||
            name.starts_with("mm.");
+}
+
+inline bool bundle_has_vision_tensors(const std::filesystem::path& path) noexcept {
+    if (path.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return false;
+    try {
+        const checkpoint::Bundle bundle(path);
+        for (const std::string_view name : bundle.names()) {
+            if (is_vision_tensor_name(name)) return true;
+        }
+    } catch (...) {
+    }
+    return false;
+}
+
+inline std::optional<std::filesystem::path> scan_dir_for_mmproj_gguf(
+    const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (dir.empty() || !fs::is_directory(dir, ec) || ec) return std::nullopt;
+    std::vector<fs::path> matches;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code f_ec;
+        if (!it->is_regular_file(f_ec) || f_ec) continue;
+        const std::string name = parse::ascii_lower(os::path_utf8(it->path().filename()));
+        if (name.find("mmproj") != std::string::npos && name.ends_with(".gguf")) {
+            matches.push_back(it->path());
+        }
+    }
+    auto rank = [](const fs::path& p) {
+        const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
+        if (low.find("bf16") != std::string::npos) return 0;
+        if (low.find("f16") != std::string::npos) return 1;
+        if (low.find("f32") != std::string::npos) return 2;
+        return 3;
+    };
+    std::sort(matches.begin(), matches.end(), [&](const auto& a, const auto& b) {
+        const int ra = rank(a);
+        const int rb = rank(b);
+        return ra != rb ? (ra < rb) : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
+    });
+    for (const auto& cand : matches) {
+        if (bundle_has_vision_tensors(cand)) return cand;
+    }
+    return std::nullopt;
+}
+
+inline std::optional<std::filesystem::path> find_mmproj_gguf(
+    const std::filesystem::path& model_path) {
+    namespace fs = std::filesystem;
+    if (model_path.empty()) return std::nullopt;
+    fs::path resolved = model_path;
+    try {
+        resolved = checkpoint::resolve_model_path(model_path);
+    } catch (...) {
+    }
+    std::error_code ec;
+    fs::path dir = fs::is_directory(resolved, ec) ? resolved : resolved.parent_path();
+    if (dir.empty()) dir = fs::path(".");
+    const fs::path canon = fs::weakly_canonical(dir, ec);
+    if (!ec && !canon.empty()) {
+        dir = canon;
+    } else {
+        ec.clear();
+        const fs::path abs = fs::absolute(dir, ec);
+        if (!ec && !abs.empty()) dir = abs.lexically_normal();
+    }
+    if (auto found = scan_dir_for_mmproj_gguf(dir)) return found;
+    if (dir.has_parent_path() && dir.parent_path() != dir) {
+        if (auto found = scan_dir_for_mmproj_gguf(dir.parent_path())) return found;
+    }
+    return std::nullopt;
 }
 
 inline bool is_drafter_tensor_name(std::string_view name) noexcept {
@@ -487,10 +562,17 @@ inline gpu::ModelFootprint probe_standard_footprint(
             use_pruned_unembed);
     }
 
-    if (vision_path.has_value() && !vision_path->empty() && fp.vision_bytes == 0) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(*vision_path, ec) && !ec) {
-            fp.vision_bytes = static_cast<std::size_t>(std::filesystem::file_size(*vision_path, ec));
+    if (fp.vision_bytes == 0) {
+        std::optional<std::filesystem::path> eff_vision = vision_path;
+        if ((!eff_vision.has_value() || eff_vision->empty()) && !model_path.empty()) {
+            eff_vision = find_mmproj_gguf(model_path);
+        }
+        if (eff_vision.has_value() && !eff_vision->empty()) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(*eff_vision, ec) && !ec) {
+                fp.vision_bytes =
+                    static_cast<std::size_t>(std::filesystem::file_size(*eff_vision, ec));
+            }
         }
     }
     if (fp.vision_bytes > 0) {

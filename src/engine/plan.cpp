@@ -149,7 +149,7 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     const auto fit_verify_rows = [&](int s) noexcept -> int {
         return floor_verify_bucket(std::min(
             sp.max_spec_verify_rows,
-            std::max(s * 2, std::min(32, draft::k_batch_max_verify_rows))));
+            std::max(s * 2, std::min({32, draft::k_batch_max_verify_rows, s * 8}))));
     };
 
     enum class VerifyBudgetTier : uint8_t {

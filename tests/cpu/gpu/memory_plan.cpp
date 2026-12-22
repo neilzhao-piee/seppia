@@ -2928,6 +2928,77 @@ void test_issue499_combined_host_pin_and_kv_ctx_drafter_matrix() {
     }
 }
 
+void test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor() {
+    const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
+    gpu::HostSnapshot host = make_host(64, 48, false);
+    host.supports_avx2 = true;
+    host.usable_physical_cores = 16;
+
+    {
+        gpu::ModelFootprint fp{};
+        fp.static_dense_bytes = 17 * k_gib;
+        fp.drafter_bytes = 1920 * k_mib;
+        fp.vision_bytes = 3940 * k_mib;
+        fp.vision_dynamic_peak_bytes = 294 * k_mib;
+        fp.decode_scratch_bytes = 64 * k_mib;
+        fp.prefill_peak_bytes = 192 * k_mib;
+        fp.graph_overhead_bytes = 32 * k_mib;
+        fp.bytes_per_slot_state = 128 * k_mib;
+        fp.has_slot_checkpoints = true;
+        fp.bytes_per_checkpoint = 128 * k_mib;
+        fp.default_kv_format = kv::Format::fp8;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = gpu::KvFormatFootprint{
+            .page_tokens = 16,
+            .bytes_per_page = 1 * k_mib,
+        };
+
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 65536};
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.vision_mode = gpu::VisionMode::resident;
+        req.is_vision_explicit = false;
+
+        const gpu::MemoryPlan plan = gpu::plan_memory(dev24, host, fp, req);
+        assert_plan_conservation(plan, dev24, fp);
+        SEPPIA_TEST_EQ(plan.vision_mode, gpu::VisionMode::dynamic);
+        SEPPIA_TEST_CHECK(plan.fitted_ctx_tokens >= 16384);
+
+        fp.vision_dynamic_peak_bytes = 6 * k_gib;
+        const gpu::MemoryPlan plan_off = gpu::plan_memory(dev24, host, fp, req);
+        assert_plan_conservation(plan_off, dev24, fp);
+        SEPPIA_TEST_EQ(plan_off.vision_mode, gpu::VisionMode::off);
+    }
+
+    {
+        gpu::ModelFootprint fp =
+            make_moe_footprint(40, 256, 8, 2048 * k_kib, 3500 * k_mib, 512 * k_mib);
+        fp.has_slot_checkpoints = true;
+        fp.bytes_per_slot_state = 66 * k_mib;
+        fp.bytes_per_checkpoint = 66 * k_mib;
+
+        gpu::PlanRequest req_b1{};
+        req_b1.kv_format = kv::Format::fp8;
+        req_b1.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 32768};
+        req_b1.kv_grow = true;
+        req_b1.vram_budget_bytes = 20 * k_gib;
+        req_b1.max_batch_slots = 1;
+        req_b1.is_max_batch_explicit = false;
+
+        gpu::PlanRequest req_b3 = req_b1;
+        req_b3.max_batch_slots = 3;
+        req_b3.is_max_batch_explicit = true;
+
+        const gpu::MemoryPlan p1 = gpu::plan_memory(dev24, host, fp, req_b1);
+        const gpu::MemoryPlan p3 = gpu::plan_memory(dev24, host, fp, req_b3);
+        assert_plan_conservation(p1, dev24, fp);
+        assert_plan_conservation(p3, dev24, fp);
+        SEPPIA_TEST_CHECK(p3.cards[0].scratch_and_graph_bytes >=
+                          p1.cards[0].scratch_and_graph_bytes + 2u * fp.bytes_per_slot_state);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2955,5 +3026,6 @@ int main() {
         test_489_16_thread_tsan_planner_and_probe();
         test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity();
         test_issue499_combined_host_pin_and_kv_ctx_drafter_matrix();
+        test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor();
     });
 }

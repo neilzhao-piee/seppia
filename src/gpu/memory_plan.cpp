@@ -920,10 +920,14 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         vram::sat_add(fp.static_dense_bytes,
                       vram::sat_add(eff_lm_head_bytes, fp.pruned_unembed_bytes)),
         vram::sat_add(fp.lora_bytes, req.has_drafter ? fp.drafter_bytes : 0));
+    const std::size_t extra_explicit_slots =
+        (req.is_max_batch_explicit && req.max_batch_slots > 1)
+            ? static_cast<std::size_t>(req.max_batch_slots - 1) * fp.bytes_per_slot_state
+            : std::size_t{0};
     const std::size_t scratch_and_graph = vram::sat_add(
         vram::sat_add(fp.decode_scratch_bytes, fp.prefill_peak_bytes),
         vram::sat_add(fp.graph_overhead_bytes,
-                      vram::sat_add(fp.bytes_per_slot_state,
+                      vram::sat_add(vram::sat_add(fp.bytes_per_slot_state, extra_explicit_slots),
                                     fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0)));
 
     const int target_ctx_tokens = req.kv_pool_tokens.value_or(req.ctx.tokens);
@@ -957,6 +961,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         (primary.is_unified_memory && fp.aux_mmap_bytes > 0 && req.ple_io == PleIoPreference::ram)
             ? fp.aux_mmap_bytes
             : std::size_t{0};
+    bool auto_downgraded_vision = false;
     if (!req.is_vision_explicit && req.vision_mode == VisionMode::resident && fp.vision_bytes > 0) {
         const bool probe_embed_host = req.is_embed_host.value_or(!primary.is_unified_memory);
         const std::size_t probe_uma =
@@ -984,8 +989,12 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             }
         }
         if (!keep_vision_resident) {
-            req.vision_mode = VisionMode::off;
-            plan.vision_mode = VisionMode::off;
+            const bool can_dynamic =
+                fp.vision_dynamic_peak_bytes > 0 && fp.vision_dynamic_peak_bytes < fp.vision_bytes &&
+                probe_usable >= vram::sat_add(base_need_no_vis, fp.vision_dynamic_peak_bytes);
+            req.vision_mode = can_dynamic ? VisionMode::dynamic : VisionMode::off;
+            plan.vision_mode = req.vision_mode;
+            auto_downgraded_vision = (req.vision_mode == VisionMode::dynamic);
         }
     }
     const std::size_t base_static_no_embed = vram::sat_add(
@@ -1187,11 +1196,9 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     const std::size_t res_moe_avail = primary_usable_res - upfront_base_need;
     bool used_resident_path = try_full_resident_moe(active_devices, res_budgets, res_moe_avail, fp,
                                                     plan.expert_layers, res_cards);
-    const std::size_t min_pool_floor = vram::sat_add(
-        (req.is_max_batch_explicit && req.max_batch_slots > 1)
-            ? static_cast<std::size_t>(req.max_batch_slots - 1) * fp.bytes_per_slot_state
-            : std::size_t{0},
-        fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : std::size_t{0});
+    std::size_t spill_pool_headroom = 0;
+    const std::size_t min_pool_floor =
+        fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : std::size_t{0};
     if (used_resident_path && req.kv_grow && !fp.moe_layers.empty()) {
         const int target_kv_pages = static_cast<int>(ceil_div_size(
             static_cast<std::size_t>(target_ctx_tokens), static_cast<std::size_t>(kvf.page_tokens)));
@@ -1250,12 +1257,36 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                     is_fixed_ctx ? covered_by_elastic
                                  : (!cand_indices.empty() &&
                                     align_down_size(cand_reclaim, k_vmm_gran_bytes) > cand_vmm_oh);
-                if (apply_elastic) {
+                bool starves_base_ckpt = false;
+                std::size_t steady_reserve = 0;
+                if (apply_elastic && is_fixed_ctx && fp.has_slot_checkpoints &&
+                    !req.is_max_batch_explicit && target_kv_pages > upfront_kv_pages) {
+                    const int steady_step_pages = std::min(
+                        target_kv_pages - upfront_kv_pages,
+                        static_cast<int>(ceil_div_size(
+                            static_cast<std::size_t>(k_kv_grow_steady_tokens),
+                            static_cast<std::size_t>(kvf.page_tokens))));
+                    const std::size_t steady_delta_bytes = vram::mul_div_floor(
+                        static_cast<std::size_t>(steady_step_pages), kvf.bytes_per_page, 1);
+                    const std::size_t kv_growth_need =
+                        vram::sat_sub(need_full_kv_with_oh, upfront_kv_bytes);
+                    steady_reserve = std::min(
+                        kv_growth_need,
+                        vram::sat_add(steady_delta_bytes, k_kv_grow_headroom_bytes));
+                    const std::size_t eff_free_after_kv =
+                        vram::sat_sub(vram::sat_sub(res_kv_avail_now, cand_vmm_oh),
+                                      upfront_kv_bytes);
+                    starves_base_ckpt = eff_free_after_kv < steady_reserve;
+                }
+                if (apply_elastic && !starves_base_ckpt) {
                     for (std::size_t idx : cand_indices) {
                         plan.expert_layers[idx].is_elastic = true;
                     }
                     res_cards[0].expert_vram_bytes =
                         vram::sat_add(res_cards[0].expert_vram_bytes, cand_vmm_oh);
+                } else if (starves_base_ckpt) {
+                    spill_pool_headroom = steady_reserve;
+                    used_resident_path = false;
                 }
             }
             if (is_fixed_ctx && !covered_by_elastic && !primary.is_unified_memory) {
@@ -1287,7 +1318,8 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                  format_mib(upfront_base_need - primary_usable_spill) + " MiB)";
             return plan;
         }
-        const std::size_t spill_moe_avail = primary_usable_spill - upfront_base_need;
+        const std::size_t spill_moe_avail =
+            vram::sat_sub(primary_usable_spill - upfront_base_need, spill_pool_headroom);
         const std::size_t fixed_target_kv =
             (req.kv_grow && is_fixed_ctx)
                 ? kv_bytes_for_pages(
@@ -1631,10 +1663,15 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         const std::size_t primary_unused = vram::sat_sub(primary_usable, primary_allocated);
         const std::size_t dynamic_avail = vram::sat_add(primary_unused, reclaimable_lru_bytes);
         if (vision_need > dynamic_avail) {
-            plan.reject_reason = "VisionMode::dynamic needs " + format_mib(vision_need) +
-                                 " MiB peak VRAM, but only " + format_mib(dynamic_avail) +
-                                 " MiB is available above floor + reclaimable MoE LRU";
-            return plan;
+            if (auto_downgraded_vision) {
+                req.vision_mode = VisionMode::off;
+                plan.vision_mode = VisionMode::off;
+            } else {
+                plan.reject_reason = "VisionMode::dynamic needs " + format_mib(vision_need) +
+                                     " MiB peak VRAM, but only " + format_mib(dynamic_avail) +
+                                     " MiB is available above floor + reclaimable MoE LRU";
+                return plan;
+            }
         }
     }
 

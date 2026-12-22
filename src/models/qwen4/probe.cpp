@@ -105,7 +105,7 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
 constexpr std::size_t estimate_prefill_scratch_bytes(int chunk_tokens, int hidden_dim) noexcept {
     const std::size_t hidden = static_cast<std::size_t>(hidden_dim > 0 ? hidden_dim : 1);
     const std::size_t raw = static_cast<std::size_t>(chunk_tokens > 0 ? chunk_tokens : 1) *
-                            hidden * 64u;
+                            hidden * 128u;
     return raw > (std::size_t{64} << 20) ? raw : (std::size_t{64} << 20);
 }
 
@@ -213,11 +213,22 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;
-    const std::size_t ckpt_bytes =
-        estimate_checkpoint_state_bytes(cfg, probe_kv_fmt, cfg.ple_layer_idx >= 0);
-    fp.has_slot_checkpoints = (num_gdn_layers(cfg) > 0 || cfg.ple_layer_idx >= 0);
+    const bool has_ple = cfg.ple_layer_idx >= 0;
+    const std::size_t ckpt_bytes = estimate_checkpoint_state_bytes(cfg, probe_kv_fmt, has_ple);
+    fp.has_slot_checkpoints = (num_gdn_layers(cfg) > 0 || has_ple);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
+    FinalizeReserveInput fin{};
+    fin.model = cfg;
+    fin.kv_fmt = probe_kv_fmt;
+    fin.prefill_chunk_tokens = std::min(eff_prefill_chunk, k_min_vram_clamped_chunk);
+    fin.has_ple = has_ple;
+    fin.enable_spec = in.has_drafter;
+    fin.kv_grow = true;
+    fin.slot_state_bytes = fp.bytes_per_slot_state;
+    const std::size_t non_prefill_extra =
+        vram::sat_sub(estimate_non_prefill_reserve_bytes(fin), fp.bytes_per_slot_state);
+    fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
     return fp;
 }
 
