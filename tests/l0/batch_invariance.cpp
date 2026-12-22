@@ -1030,7 +1030,8 @@ void test_router_bf16_and_lm_head_invariance(const GpuContext& gpu, Rng& rng) {
             int cols;
         };
         for (const BfShape& bs : {BfShape{"gdn_ba", 64, 2048}, BfShape{"ple_gate", 512, 2048},
-                                  BfShape{"ple_val", 2048, 2048}, BfShape{"ple_key", 8192, 2048}}) {
+                                  BfShape{"ple_val", 2048, 2048}, BfShape{"ple_key", 8192, 2048},
+                                  BfShape{"hc_down_bf16", 256, 8192}}) {
             const auto wh = rand_bf16(rng, static_cast<std::size_t>(bs.rows) * bs.cols, 0.5);
             DeviceArray<__nv_bfloat16> dw(wh);
             weights::Dense wd{dw.get(), nullptr, nullptr, nullptr, bs.rows, bs.cols, 0,

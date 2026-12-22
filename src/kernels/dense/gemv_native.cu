@@ -310,6 +310,10 @@ gemv_mma_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
         if constexpr (SplitK == 4) {
             return (cs[0][m][r] + cs[1][m][r]) + (cs[2][m][r] + cs[3][m][r]);
         }
+        if constexpr (SplitK == 8) {
+            return ((cs[0][m][r] + cs[1][m][r]) + (cs[2][m][r] + cs[3][m][r])) +
+                   ((cs[4][m][r] + cs[5][m][r]) + (cs[6][m][r] + cs[7][m][r]));
+        }
         float s = 0.0f;
 #pragma unroll
         for (int k = 0; k < SplitK; ++k) s += cs[k][m][r];

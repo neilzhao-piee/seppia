@@ -240,17 +240,13 @@ void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
     const int fitted_ctx = bounds.reserved_ctx_tokens;
     checkpoint_slots_ = std::max(0, cfg.checkpoint_slots);
     batch_pool_initialized_ = true;
-    mapped_kv_pages_ = req_pages;
     const int target_ctx = fitted_ctx > 0 ? fitted_ctx : max_ctx_;
     if (!state_ || target_ctx != max_ctx_) {
         max_ctx_ = target_ctx;
-        const std::size_t scratch_bytes =
-            measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
-                                  k_prefill_chunk_tokens, max_ctx_);
-        state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_, 8,
-                                                scratch_bytes, stream_.get());
-        reserve_state_engram_stages();
+        state_.reset();
+        ensure_state();
     }
+    mapped_kv_pages_ = req_pages;
     if (!batch_sampler_.is_initialized()) {
         batch_sampler_.init(weights_->cfg.vocab_size, 1, 8);
     }
@@ -1044,6 +1040,7 @@ SpecStats DeepSeekRuntime::run_spec_decode(
     SpecStats stats{};
     stats.finish = FinishReason::length;
     if (max_new_tokens <= 0 || first_logits_dev == nullptr) return stats;
+    ensure_state();
 
     nn::Sampler sampler{};
     sampler.params.temperature = sampling.temperature;

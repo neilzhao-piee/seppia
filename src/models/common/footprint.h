@@ -218,22 +218,25 @@ inline bool is_vision_tensor_name(std::string_view name) noexcept {
            name.starts_with("mm.");
 }
 
-inline bool bundle_has_vision_tensors(const std::filesystem::path& path) noexcept {
+template <typename Pred = bool (*)(std::string_view) noexcept>
+inline bool bundle_has_vision_tensors(const std::filesystem::path& path,
+                                      Pred pred = &is_vision_tensor_name) noexcept {
     if (path.empty()) return false;
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) return false;
     try {
         const checkpoint::Bundle bundle(path);
         for (const std::string_view name : bundle.names()) {
-            if (is_vision_tensor_name(name)) return true;
+            if (pred(name)) return true;
         }
     } catch (...) {
     }
     return false;
 }
 
+template <typename Pred = bool (*)(std::string_view) noexcept>
 inline std::optional<std::filesystem::path> scan_dir_for_mmproj_gguf(
-    const std::filesystem::path& dir) {
+    const std::filesystem::path& dir, Pred pred = &is_vision_tensor_name) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (dir.empty() || !fs::is_directory(dir, ec) || ec) return std::nullopt;
@@ -259,13 +262,14 @@ inline std::optional<std::filesystem::path> scan_dir_for_mmproj_gguf(
         return ra != rb ? (ra < rb) : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
     });
     for (const auto& cand : matches) {
-        if (bundle_has_vision_tensors(cand)) return cand;
+        if (bundle_has_vision_tensors(cand, pred)) return cand;
     }
     return std::nullopt;
 }
 
+template <typename Pred = bool (*)(std::string_view) noexcept>
 inline std::optional<std::filesystem::path> find_mmproj_gguf(
-    const std::filesystem::path& model_path) {
+    const std::filesystem::path& model_path, Pred pred = &is_vision_tensor_name) {
     namespace fs = std::filesystem;
     if (model_path.empty()) return std::nullopt;
     fs::path resolved = model_path;
@@ -284,9 +288,9 @@ inline std::optional<std::filesystem::path> find_mmproj_gguf(
         const fs::path abs = fs::absolute(dir, ec);
         if (!ec && !abs.empty()) dir = abs.lexically_normal();
     }
-    if (auto found = scan_dir_for_mmproj_gguf(dir)) return found;
+    if (auto found = scan_dir_for_mmproj_gguf(dir, pred)) return found;
     if (dir.has_parent_path() && dir.parent_path() != dir) {
-        if (auto found = scan_dir_for_mmproj_gguf(dir.parent_path())) return found;
+        if (auto found = scan_dir_for_mmproj_gguf(dir.parent_path(), pred)) return found;
     }
     return std::nullopt;
 }

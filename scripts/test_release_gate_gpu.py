@@ -1323,14 +1323,12 @@ class ReleaseGateGpuTests(unittest.TestCase):
             self.assertEqual(gate.evaluate_case_floors("C2_batch_matrix_nemochonk", res), [])
 
     def test_v083_harness_fixes_mtp_qproj_spec_decode_na_and_e1_single_prompt(self) -> None:
-        # 1. detect_q_proj_target skips mtp.* and dspark.* keys
         self.assertFalse(gate._is_language_q_proj_key("mtp.layers.0.self_attn.q_proj.weight"))
         self.assertFalse(gate._is_language_q_proj_key("dspark.layers.0.self_attn.q_proj.weight"))
         self.assertTrue(
             gate._is_language_q_proj_key("model.language_model.layers.11.self_attn.q_proj.weight")
         )
 
-        # 2. decode_graph=N/A is accepted when spec_graph=ON (still fails when spec_graph=N/A or decode_graph=OFF)
         spec_only = {
             "decode_graph": "N/A",
             "spec_graph": "ON(replays=16)",
@@ -1342,7 +1340,6 @@ class ReleaseGateGpuTests(unittest.TestCase):
         bad_both_na = {"decode_graph": "N/A", "spec_graph": "N/A", "perf_warns": []}
         self.assertTrue(any("decode_graph" in f for f in gate.evaluate_case_floors("A3_kv_seal2_1m", bad_both_na)))
 
-        # 3. E1 with_nsys uses single-prompt --suite chat --limit 1 and ensures TMPDIR exists
         e1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "E1_mem_leak_and_quality")
         seen_cmds: list[list[str]] = []
         with tempfile.TemporaryDirectory(prefix="seppia_test_e1_") as tmp_s:

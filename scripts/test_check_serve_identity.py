@@ -520,7 +520,6 @@ def test_concurrency_serialization_and_strict_perf() -> None:
         ])
         assert rc_ok == 0
 
-        # Grammar-constrained mega_graph=ON(...,partial=constraint) is lawful; other partial= fails
         fails_ok: list[str] = []
         assert csi._check_strict_perf(
             {

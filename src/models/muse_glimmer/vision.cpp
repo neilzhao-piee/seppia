@@ -462,27 +462,13 @@ void load_patch_weight_still(const checkpoint::Bundle& b, int hidden, int patch_
 }  // namespace
 
 bool has_vision_weights(const std::filesystem::path& path) {
-    if (path.empty()) return false;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return false;
-    try {
-        const checkpoint::Bundle bundle(path);
-        for (const std::string_view name : bundle.names()) {
-            if (is_vision_key(name)) return true;
-        }
-    } catch (...) {
-    }
-    return false;
+    return models::bundle_has_vision_tensors(path, &is_vision_key);
 }
 
 std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
     if (model_path.empty()) return std::nullopt;
     if (has_vision_weights(model_path)) return model_path;
-    if (const auto found = models::find_mmproj_gguf(model_path);
-        found.has_value() && has_vision_weights(*found)) {
-        return found;
-    }
-    return std::nullopt;
+    return models::find_mmproj_gguf(model_path, &is_vision_key);
 }
 
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConfig& cfg,

@@ -880,8 +880,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
                 out->cfg.inter_size, stream);
         }
     } else {
-        const std::size_t avail_vram_for_experts =
-            free_vram > vram_reserve ? (free_vram - vram_reserve) : (free_vram / 2u);
+        const std::size_t avail_vram_for_experts = vram::sat_sub(free_vram, vram_reserve);
         const os::HostMemInfo hmem = os::host_mem_info();
         const std::size_t os_reserve =
             std::max(hmem.total_bytes / 5u, std::min(k_min_host_headroom_bytes, hmem.total_bytes / 3u));

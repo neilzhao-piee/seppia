@@ -496,7 +496,6 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, std::size_t 
         set_reduction(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
         entry.found = query_heuristic();
         if (!entry.found) {
-            set_workspace(ws_bytes);
             set_reduction(CUBLASLT_REDUCTION_SCHEME_MASK);
             entry.found = query_heuristic();
             if (entry.found) {

@@ -666,23 +666,11 @@ void parse_vision_gguf_metadata(const gguf::File& file, VisionConfig& vision) no
 }
 
 bool has_vision_weights(const std::filesystem::path& path) {
-    if (path.empty()) return false;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return false;
-    try {
-        const checkpoint::Bundle bundle(path);
-        for (const std::string_view name : bundle.names()) {
-            if (is_vision_key(name)) return true;
-        }
-    } catch (...) {
-    }
-    return false;
+    return models::bundle_has_vision_tensors(path, &is_vision_key);
 }
 
 std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::path& model_path) {
-    const auto found = models::find_mmproj_gguf(model_path);
-    if (found.has_value() && has_vision_weights(*found)) return found;
-    return std::nullopt;
+    return models::find_mmproj_gguf(model_path, &is_vision_key);
 }
 
 ArchConfig load_arch_config(const std::filesystem::path& model_path) {
