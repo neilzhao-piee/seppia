@@ -754,28 +754,65 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         }
     }
 
+    const int newly_pinned_match_pages =
+        (!tier_hit && !match.page_ids.empty()) ? kv_pool_.count_unpinned_pages(match.page_ids) : 0;
+    int active_pending_prefill_pages = 0;
+    if (!active_.empty()) {
+        const std::vector<KvSlotSnapshot> snaps = kv_pool_.active_slot_snapshots();
+        for (const auto& entry : active_) {
+            if (!entry->is_prefilling) continue;
+            int cur_pages = 0;
+            for (const KvSlotSnapshot& snap : snaps) {
+                if (snap.slot_id == entry->slot_id) {
+                    cur_pages = snap.page_count;
+                    break;
+                }
+            }
+            const int target_pages = math::ceil_div(entry->target_prefill_tokens, page_tokens);
+            active_pending_prefill_pages += std::max(0, target_pages - cur_pages);
+        }
+    }
+
     KvPoolStats ks = kv_pool_.stats();
-    if (!plan::can_admit(ks, page_tokens, admit_need_tokens, admit_headroom_tokens)) {
-        if (ks.active_slots < ks.max_slots && ks.mapped_pages < ks.reserved_max_pages) {
-            const int need_pages =
-                math::ceil_div(admit_need_tokens + admit_headroom_tokens, page_tokens);
+    constexpr double k_max_active_kv_ratio = 0.92;
+    if (!plan::can_admit(ks, page_tokens, admit_need_tokens, admit_headroom_tokens,
+                         k_max_active_kv_ratio, active_pending_prefill_pages,
+                         newly_pinned_match_pages)) {
+        const int need_pages =
+            active_pending_prefill_pages + newly_pinned_match_pages +
+            math::ceil_div(admit_need_tokens + admit_headroom_tokens, page_tokens);
+        const int evictable_cached =
+            std::max(0, ks.cached_unpinned_pages - ks.active_pinned_checkpoint_pages);
+        const int max_possible_avail =
+            ks.free_pages + evictable_cached + (ks.reserved_max_pages - ks.mapped_pages);
+        const bool ratio_possible =
+            ks.active_slots == 0 || ks.reserved_max_pages <= 0 ||
+            (static_cast<double>(ks.active_pages + active_pending_prefill_pages) /
+             static_cast<double>(ks.reserved_max_pages)) < k_max_active_kv_ratio;
+        if (ks.active_slots < ks.max_slots && ks.mapped_pages < ks.reserved_max_pages &&
+            (active_.empty() || (max_possible_avail >= need_pages && ratio_possible))) {
             int ratio_floor = 0;
             if (ks.active_slots > 0) {
-                const int active_after =
-                    ks.active_pages + math::ceil_div(admit_need_tokens, page_tokens);
-                ratio_floor =
-                    static_cast<int>(std::ceil(static_cast<double>(active_after) / 0.92)) + 1;
+                const int active_after = ks.active_pages + active_pending_prefill_pages +
+                                         newly_pinned_match_pages +
+                                         math::ceil_div(admit_need_tokens, page_tokens);
+                ratio_floor = static_cast<int>(
+                                  std::ceil(static_cast<double>(active_after) / k_max_active_kv_ratio)) +
+                              1;
             }
             const GrowPageTargets gt =
                 grow_target_pages(ks, need_pages, kv_pool_.config().grow_step_pages, ratio_floor);
             (void)try_grow_kv_pages(gt.min_target, gt.pref_target);
             ks = kv_pool_.stats();
         }
-        if (!plan::can_admit(ks, page_tokens, admit_need_tokens, admit_headroom_tokens)) {
+        if (!plan::can_admit(ks, page_tokens, admit_need_tokens, admit_headroom_tokens,
+                             k_max_active_kv_ratio, active_pending_prefill_pages,
+                             newly_pinned_match_pages)) {
             if (!active_.empty() || ks.active_slots > 0) {
                 return false;
             }
-            if (!plan::can_admit(ks, page_tokens, admit_need_tokens, 0)) {
+            if (!plan::can_admit(ks, page_tokens, admit_need_tokens, 0, k_max_active_kv_ratio, 0,
+                                 newly_pinned_match_pages)) {
                 throw std::runtime_error("engine::Loop::admit_one: prompt exceeds KV pool capacity");
             }
         }
@@ -1545,6 +1582,7 @@ void Loop::preempt_one_victim() {
     (void)kv_pool_.preempt_slot(vid);
     spec_gate_.release_slot(vid);
     reset_slot_and_drafter(vid);
+    defer_admit_after_preempt_ = true;
     victim_ar->req->is_resumed = true;
     {
         std::lock_guard lock(mu_);
@@ -1636,7 +1674,10 @@ void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {
 
 void Loop::worker_tick() {
     handle_control_cmds();
-    try_admit_waiting();
+    if (!defer_admit_after_preempt_ || active_.empty()) {
+        try_admit_waiting();
+    }
+    defer_admit_after_preempt_ = false;
 
     int decode_count = 0;
     int prefill_count = 0;

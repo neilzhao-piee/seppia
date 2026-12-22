@@ -199,6 +199,7 @@ class KvPool {
     std::vector<KvSlotSnapshot> active_slot_snapshots() const;
     bool is_slot_active(int32_t slot_id) const;
     int32_t page_refcount(int32_t page_id) const;
+    int count_unpinned_pages(std::span<const int32_t> page_ids) const;
 
     int grow_mapped(int new_mapped_pages);
     int highest_live_page_id() const;

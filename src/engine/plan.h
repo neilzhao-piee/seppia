@@ -73,7 +73,8 @@ void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling
               bool allow_sliced_vision = false);
 
 bool can_admit(const KvPoolStats& stats, int page_tokens, int unmatched_tokens,
-               int headroom_tokens = 256, double max_active_kv_ratio = 0.92) noexcept;
+               int headroom_tokens = 256, double max_active_kv_ratio = 0.92,
+               int active_pending_prefill_pages = 0, int newly_pinned_pages = 0) noexcept;
 
 int32_t slot(int max_slots, std::span<const bool> slot_occupied) noexcept;
 

@@ -451,17 +451,20 @@ void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling
 }
 
 bool can_admit(const KvPoolStats& stats, int page_tokens, int unmatched_tokens, int headroom_tokens,
-               double max_active_kv_ratio) noexcept {
+               double max_active_kv_ratio, int active_pending_prefill_pages,
+               int newly_pinned_pages) noexcept {
     if (stats.active_slots >= stats.max_slots || page_tokens <= 0) return false;
+    const int pending_pages = std::max(0, active_pending_prefill_pages);
+    const int pin_pages = std::max(0, newly_pinned_pages);
     const int need_tokens = std::max(0, unmatched_tokens) + std::max(0, headroom_tokens);
-    const int need_pages = math::ceil_div(need_tokens, page_tokens);
+    const int need_pages = pending_pages + pin_pages + math::ceil_div(need_tokens, page_tokens);
     const int evictable_cached =
         std::max(0, stats.cached_unpinned_pages - stats.active_pinned_checkpoint_pages);
     const int avail_pages = stats.free_pages + evictable_cached;
     if (avail_pages < need_pages) return false;
     if (stats.active_slots > 0 && stats.mapped_pages > 0) {
-        const double ratio =
-            static_cast<double>(stats.active_pages) / static_cast<double>(stats.mapped_pages);
+        const double ratio = static_cast<double>(stats.active_pages + pending_pages) /
+                             static_cast<double>(stats.mapped_pages);
         if (ratio >= max_active_kv_ratio) return false;
     }
     return true;

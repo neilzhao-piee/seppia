@@ -414,6 +414,7 @@ class Loop {
     std::chrono::steady_clock::time_point idle_since_{};
     bool has_idle_since_ = false;
     bool idle_reclaim_blocked_ = false;
+    bool defer_admit_after_preempt_ = false;
     double measured_prefill_tok_s_ = 0.0;
     double decode_credit_ms_ = 0.0;
     bool burst_idle_ = true;
