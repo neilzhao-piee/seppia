@@ -2994,8 +2994,8 @@ void test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor() {
         const gpu::MemoryPlan p3 = gpu::plan_memory(dev24, host, fp, req_b3);
         assert_plan_conservation(p1, dev24, fp);
         assert_plan_conservation(p3, dev24, fp);
-        SEPPIA_TEST_CHECK(p3.cards[0].scratch_and_graph_bytes >=
-                          p1.cards[0].scratch_and_graph_bytes + 2u * fp.bytes_per_slot_state);
+        SEPPIA_TEST_CHECK(p3.cards[0].estimated_free_vram_bytes >=
+                          p1.cards[0].estimated_free_vram_bytes + 2u * fp.bytes_per_slot_state);
     }
 }
 

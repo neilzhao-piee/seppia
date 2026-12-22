@@ -927,7 +927,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     const std::size_t scratch_and_graph = vram::sat_add(
         vram::sat_add(fp.decode_scratch_bytes, fp.prefill_peak_bytes),
         vram::sat_add(fp.graph_overhead_bytes,
-                      vram::sat_add(vram::sat_add(fp.bytes_per_slot_state, extra_explicit_slots),
+                      vram::sat_add(fp.bytes_per_slot_state,
                                     fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0)));
 
     const int target_ctx_tokens = req.kv_pool_tokens.value_or(req.ctx.tokens);
@@ -1197,8 +1197,9 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     bool used_resident_path = try_full_resident_moe(active_devices, res_budgets, res_moe_avail, fp,
                                                     plan.expert_layers, res_cards);
     std::size_t spill_pool_headroom = 0;
-    const std::size_t min_pool_floor =
-        fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : std::size_t{0};
+    const std::size_t min_pool_floor = vram::sat_add(
+        extra_explicit_slots,
+        fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : std::size_t{0});
     if (used_resident_path && req.kv_grow && !fp.moe_layers.empty()) {
         const int target_kv_pages = static_cast<int>(ceil_div_size(
             static_cast<std::size_t>(target_ctx_tokens), static_cast<std::size_t>(kvf.page_tokens)));
@@ -1257,35 +1258,44 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                     is_fixed_ctx ? covered_by_elastic
                                  : (!cand_indices.empty() &&
                                     align_down_size(cand_reclaim, k_vmm_gran_bytes) > cand_vmm_oh);
-                bool starves_base_ckpt = false;
-                std::size_t steady_reserve = 0;
-                if (apply_elastic && is_fixed_ctx && fp.has_slot_checkpoints &&
-                    !req.is_max_batch_explicit && target_kv_pages > upfront_kv_pages) {
-                    const int steady_step_pages = std::min(
-                        target_kv_pages - upfront_kv_pages,
-                        static_cast<int>(ceil_div_size(
-                            static_cast<std::size_t>(k_kv_grow_steady_tokens),
-                            static_cast<std::size_t>(kvf.page_tokens))));
-                    const std::size_t steady_delta_bytes = vram::mul_div_floor(
-                        static_cast<std::size_t>(steady_step_pages), kvf.bytes_per_page, 1);
-                    const std::size_t kv_growth_need =
-                        vram::sat_sub(need_full_kv_with_oh, upfront_kv_bytes);
-                    steady_reserve = std::min(
-                        kv_growth_need,
-                        vram::sat_add(steady_delta_bytes, k_kv_grow_headroom_bytes));
+                bool starves_pool = false;
+                std::size_t pool_headroom = 0;
+                if (apply_elastic && is_fixed_ctx && target_kv_pages > upfront_kv_pages) {
                     const std::size_t eff_free_after_kv =
                         vram::sat_sub(vram::sat_sub(res_kv_avail_now, cand_vmm_oh),
                                       upfront_kv_bytes);
-                    starves_base_ckpt = eff_free_after_kv < steady_reserve;
+                    if (!req.is_max_batch_explicit && fp.has_slot_checkpoints) {
+                        const int steady_step_pages = std::min(
+                            target_kv_pages - upfront_kv_pages,
+                            static_cast<int>(ceil_div_size(
+                                static_cast<std::size_t>(k_kv_grow_steady_tokens),
+                                static_cast<std::size_t>(kvf.page_tokens))));
+                        const std::size_t steady_delta_bytes = vram::mul_div_floor(
+                            static_cast<std::size_t>(steady_step_pages), kvf.bytes_per_page, 1);
+                        const std::size_t kv_growth_need =
+                            vram::sat_sub(need_full_kv_with_oh, upfront_kv_bytes);
+                        const std::size_t steady_reserve = std::min(
+                            kv_growth_need,
+                            vram::sat_add(steady_delta_bytes, k_kv_grow_headroom_bytes));
+                        if (eff_free_after_kv < steady_reserve) {
+                            starves_pool = true;
+                            pool_headroom = steady_reserve;
+                        }
+                    } else if (req.is_max_batch_explicit && extra_explicit_slots > 0 &&
+                               res_kv_avail_now < need_full_kv_with_oh &&
+                               eff_free_after_kv < extra_explicit_slots) {
+                        starves_pool = true;
+                        pool_headroom = extra_explicit_slots;
+                    }
                 }
-                if (apply_elastic && !starves_base_ckpt) {
+                if (apply_elastic && !starves_pool) {
                     for (std::size_t idx : cand_indices) {
                         plan.expert_layers[idx].is_elastic = true;
                     }
                     res_cards[0].expert_vram_bytes =
                         vram::sat_add(res_cards[0].expert_vram_bytes, cand_vmm_oh);
-                } else if (starves_base_ckpt) {
-                    spill_pool_headroom = steady_reserve;
+                } else if (starves_pool) {
+                    spill_pool_headroom = pool_headroom;
                     used_resident_path = false;
                 }
             }
@@ -1318,8 +1328,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                  format_mib(upfront_base_need - primary_usable_spill) + " MiB)";
             return plan;
         }
-        const std::size_t spill_moe_avail =
-            vram::sat_sub(primary_usable_spill - upfront_base_need, spill_pool_headroom);
+        const std::size_t spill_moe_base = primary_usable_spill - upfront_base_need;
         const std::size_t fixed_target_kv =
             (req.kv_grow && is_fixed_ctx)
                 ? kv_bytes_for_pages(
@@ -1334,9 +1343,24 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                       kv_grow_overhead_bytes(fixed_target_kv, upfront_kv_bytes,
                                              kvf.vmm_rounding_bytes))
                 : std::size_t{0};
-        if (!place_spilled_moe(active_devices, spill_budgets, spill_moe_avail, moe_host_cap,
-                               min_kv_reclaim_bytes, fp, req, eff_spill_mode, plan.expert_layers,
-                               plan.cards, plan.reject_reason)) {
+        const std::size_t want_headroom = std::max(spill_pool_headroom, extra_explicit_slots);
+        std::vector<CardAllocation> spill_cards = plan.cards;
+        std::vector<LayerExpertPlan> spill_layers;
+        std::string spill_reject;
+        bool placed = false;
+        if (want_headroom > spill_pool_headroom && spill_moe_base > want_headroom) {
+            placed = place_spilled_moe(active_devices, spill_budgets,
+                                       spill_moe_base - want_headroom, moe_host_cap,
+                                       min_kv_reclaim_bytes, fp, req, eff_spill_mode, spill_layers,
+                                       spill_cards, spill_reject);
+        }
+        if (placed) {
+            plan.expert_layers = std::move(spill_layers);
+            plan.cards = std::move(spill_cards);
+        } else if (!place_spilled_moe(active_devices, spill_budgets,
+                                      vram::sat_sub(spill_moe_base, spill_pool_headroom),
+                                      moe_host_cap, min_kv_reclaim_bytes, fp, req, eff_spill_mode,
+                                      plan.expert_layers, plan.cards, plan.reject_reason)) {
             return plan;
         }
     }
