@@ -2997,6 +2997,29 @@ void test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor() {
         SEPPIA_TEST_CHECK(p3.cards[0].estimated_free_vram_bytes >=
                           p1.cards[0].estimated_free_vram_bytes + 2u * fp.bytes_per_slot_state);
     }
+
+    {
+        auto make_ti = [](weights::Storage s, int64_t cols, int64_t rows, std::size_t raw_b) {
+            checkpoint::TensorInfo ti{};
+            ti.storage = s;
+            ti.shape = {cols, rows};
+            ti.bytes = raw_b;
+            return ti;
+        };
+        const auto q4k = make_ti(weights::Storage::q4_k, 4096, 4096, 4096u * (4096u / 256u) * 144u);
+        SEPPIA_TEST_EQ(models::s8tc_repacked_bytes(q4k), (4096u / 16u) * (4096u / 32u) * 320u);
+        SEPPIA_TEST_EQ(models::storage_tensor_bytes(q4k, weights::DenseFormat::fp8),
+                       models::s8tc_repacked_bytes(q4k));
+
+        const auto iq4xs =
+            make_ti(weights::Storage::iq4_xs, 4096, 4096, 4096u * (4096u / 256u) * 136u);
+        SEPPIA_TEST_EQ(models::s8tc_repacked_bytes(iq4xs), (4096u / 16u) * (4096u / 32u) * 320u);
+        SEPPIA_TEST_CHECK(models::storage_tensor_bytes(iq4xs, weights::DenseFormat::fp8) >
+                          iq4xs.bytes);
+
+        const auto q8 = make_ti(weights::Storage::q8_0, 4096, 4096, 4096u * (4096u / 32u) * 34u);
+        SEPPIA_TEST_EQ(models::s8tc_repacked_bytes(q8), q8.bytes);
+    }
 }
 
 }  // namespace

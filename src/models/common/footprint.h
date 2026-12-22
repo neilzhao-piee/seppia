@@ -147,6 +147,22 @@ inline std::size_t sum_lora_bytes(
     return total;
 }
 
+inline std::size_t s8tc_repacked_bytes(const checkpoint::TensorInfo& ti) noexcept {
+    if (ti.shape.size() != 2 || ti.shape[0] <= 0 || ti.shape[1] <= 0) return 0;
+    const auto fmt = model::storage_to_dense(ti.storage);
+    if (!fmt.has_value()) return 0;
+    const weights::FormatSpec sp = weights::dense_spec(*fmt);
+    const std::size_t cols = static_cast<std::size_t>(ti.shape[0]);
+    const std::size_t rows = static_cast<std::size_t>(ti.shape[1]);
+    if (sp.s8tc_tile_bytes == 0 || (cols % 32u) != 0 ||
+        (cols % static_cast<std::size_t>(sp.qk)) != 0) {
+        return 0;
+    }
+    const std::size_t row_tiles = (rows + 15u) / 16u;
+    const std::size_t col_tiles = cols / 32u;
+    return row_tiles * col_tiles * sp.s8tc_tile_bytes;
+}
+
 inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
                                         weights::DenseFormat dense_fmt) noexcept {
     std::size_t b = ti.bytes;
@@ -159,6 +175,8 @@ inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
         b /= 2;
     } else if (is_float && dense_fmt == weights::DenseFormat::int4) {
         b /= 4;
+    } else if (!is_float) {
+        b = std::max(b, s8tc_repacked_bytes(ti));
     }
     return math::align_up(b, std::size_t{256});
 }
@@ -502,7 +520,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
         if (is_head_tensor_name(name)) {
             has_separate_head = true;
             if (!head_storage.has_value()) head_storage = ti->storage;
-            fp.lm_head_bytes += math::align_up(ti->bytes, std::size_t{256});
+            fp.lm_head_bytes +=
+                math::align_up(std::max(ti->bytes, s8tc_repacked_bytes(*ti)), std::size_t{256});
             continue;
         }
         if (cfg.experts > 0 && is_moe_expert_tensor_name(name)) {
@@ -539,7 +558,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
                     const std::size_t fp8_bytes =
                         math::align_up(rows * cols, std::size_t{256}) +
                         math::align_up(rows * sizeof(float), std::size_t{256});
-                    const std::size_t orig_bytes = math::align_up(ti->bytes, std::size_t{256});
+                    const std::size_t orig_bytes =
+                        storage_tensor_bytes(*ti, profile.precision.dense);
                     if (fp8_bytes > orig_bytes) {
                         fp.dense_fp8_repack_delta_bytes += (fp8_bytes - orig_bytes);
                     }
