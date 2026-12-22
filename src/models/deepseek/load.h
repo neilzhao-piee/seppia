@@ -86,6 +86,7 @@ struct LoadedWeights {
     bool sleeping = false;
     bool has_offloaded_experts = false;
     bool supports_in_graph_experts = true;
+    bool has_dspark_weights = false;
     uint64_t active_lora_hash = 0;
     weights::Policy resolved_policy{};
 

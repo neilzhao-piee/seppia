@@ -622,6 +622,42 @@ void test_chat_xgrammar_and_unicode_64bit_offsets() {
     }
 }
 
+void test_jinja_dict_builtin() {
+    {
+        text::JinjaTemplate tmpl("{% set d = dict() %}{{ d | length }}");
+        SEPPIA_TEST_EQ(tmpl.render(OrderedJson::object()), std::string("0"));
+    }
+    {
+        text::JinjaTemplate tmpl("{% set d = dict(a=1, b='two') %}{{ d.a }}-{{ d.b }}");
+        SEPPIA_TEST_EQ(tmpl.render(OrderedJson::object()), std::string("1-two"));
+    }
+    {
+        text::JinjaTemplate tmpl(
+            "{% set m = dict(msg, content_blocks=blocks, role='override') %}"
+            "{{ m.role }}|{{ m.content }}|{{ m.content_blocks | length }}|{{ msg.role }}");
+        const OrderedJson ctx = {
+            {"msg", {{"role", "user"}, {"content", "hello"}}},
+            {"blocks", OrderedJson::array({{{"type", "text"}, {"text", "hi"}}})},
+        };
+        SEPPIA_TEST_EQ(tmpl.render(ctx), std::string("override|hello|1|user"));
+    }
+    {
+        text::JinjaTemplate tmpl(
+            "{% set d = dict([['x', 10], ['y', 20]], y=99, z=30) %}{{ d.x }},{{ d.y }},{{ d.z }}");
+        SEPPIA_TEST_EQ(tmpl.render(OrderedJson::object()), std::string("10,99,30"));
+    }
+    for (const char* bad : {"{{ dict(a, b) }}", "{{ dict(123) }}", "{{ dict([['only_one']]) }}"}) {
+        bool threw = false;
+        try {
+            text::JinjaTemplate tmpl(bad);
+            (void)tmpl.render(OrderedJson{{"a", OrderedJson::object()}, {"b", OrderedJson::object()}});
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+    }
+}
+
 void test_cli_zdr_kv_disk_conflict_contract() {
     cli::ServeFlags sf;
     cli::ArgParser ap("seppia serve", "serve");
@@ -647,6 +683,7 @@ void test_cli_zdr_kv_disk_conflict_contract() {
 int main() {
     return seppia::test::run("text_jinja_tokenizer_dos", [] {
         test_jinja_adversarial_and_dos();
+        test_jinja_dict_builtin();
         test_tokenizer_dos_utf8_and_special_smuggling();
         test_cli_exit_code_matrix();
         test_corrupt_checkpoint_header_raii_unwind();

@@ -268,6 +268,41 @@ const func_builtins& global_builtins() {
              }
              return out;
          }},
+        {"dict",
+         [](const func_args& args) -> value {
+             auto out = mk_val<value_object>();
+             bool has_pos = false;
+             for (const auto& arg : args.get_args()) {
+                 if (is_val<value_kwarg>(arg)) continue;
+                 if (has_pos) {
+                     throw raised_exception("dict() expected at most 1 positional argument");
+                 }
+                 has_pos = true;
+                 if (is_val<value_object>(arg)) {
+                     for (const auto& kv : arg->val_obj) {
+                         if (args.ctx.checkpoint) args.ctx.checkpoint();
+                         out->insert(kv.first, kv.second);
+                     }
+                 } else if (is_val<value_array>(arg)) {
+                     for (const auto& elem : arg->val_arr) {
+                         if (args.ctx.checkpoint) args.ctx.checkpoint();
+                         if (!is_val<value_array>(elem) || elem->val_arr.size() != 2) {
+                             throw raised_exception(
+                                 "dict() iterable elements must be key-value pairs of length 2");
+                         }
+                         out->insert(elem->val_arr[0], elem->val_arr[1]);
+                     }
+                 } else {
+                     throw raised_exception("dict() positional argument must be a mapping or iterable of pairs");
+                 }
+             }
+             for (const auto& arg : args.get_args()) {
+                 if (!is_val<value_kwarg>(arg)) continue;
+                 auto kwarg = cast_val<value_kwarg>(arg);
+                 out->insert(kwarg->key, kwarg->val);
+             }
+             return out;
+         }},
         {"strftime_now",
          [](const func_args& args) -> value {
              args.ensure_vals<value_string>();

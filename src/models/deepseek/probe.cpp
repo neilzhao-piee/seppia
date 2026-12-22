@@ -517,6 +517,30 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         static_cast<std::size_t>(in.config.num_layers) * k_window_ring_slots * 528u;
     const std::size_t ring_fp16 =
         static_cast<std::size_t>(in.config.num_layers) * k_window_ring_slots * 1024u;
+    int min_ratio = 2;
+    for (int l = 0; l < in.config.num_layers; ++l) {
+        if (sched.is_kv_source(l)) {
+            min_ratio = std::min(min_ratio, std::max(1, sched.compress_ratio_of(l)));
+        }
+    }
+    const int probe_ctx = in.config.max_position_embeddings > 0
+                              ? std::min(in.config.max_position_embeddings, k_max_context_tokens)
+                              : k_orig_max_pos;
+    const int max_comp = std::max(1, (probe_ctx + min_ratio - 1) / min_ratio);
+    const int block_sz = in.config.candidate_block_size > 0 ? in.config.candidate_block_size
+                                                            : k_candidate_block_size;
+    const std::size_t score_scratch = static_cast<std::size_t>(k_prefill_chunk_tokens) *
+                                      static_cast<std::size_t>(max_comp) * sizeof(float);
+    const std::size_t mask_bytes =
+        static_cast<std::size_t>(k_prefill_chunk_tokens) *
+        static_cast<std::size_t>(std::max(1, (max_comp + block_sz - 1) / block_sz));
+    const std::size_t state_misc_bytes =
+        static_cast<std::size_t>(in.config.num_layers) * 8u * 1024u +
+        static_cast<std::size_t>(8) * static_cast<std::size_t>(std::max(0, in.config.vocab_size)) *
+            sizeof(float);
+    fp.prefill_peak_bytes = vram::sat_add(
+        fp.prefill_peak_bytes,
+        vram::sat_add(score_scratch, vram::sat_add(mask_bytes, state_misc_bytes)));
     fp.default_kv_format = kv::Format::fp8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);

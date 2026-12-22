@@ -46,6 +46,7 @@ inline constexpr int k_kv_bytes_fp8 = 920;
 inline constexpr int k_kv_bytes_fp16 = 3200;
 inline constexpr int k_max_context_tokens = 1048576;
 inline constexpr int k_orig_max_pos = 65536;
+inline constexpr int k_prefill_chunk_tokens = 256;
 
 inline constexpr float k_rms_norm_eps = 1e-6f;
 inline constexpr float k_mhc_rms_eps = 1e-20f;

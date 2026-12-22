@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "kernels/attn/mla.h"
 #include "kernels/head/head.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
@@ -15,6 +16,7 @@
 #include "nn/ctx.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
+#include "seppia/vram.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -31,8 +33,6 @@
 
 namespace seppia::models::deepseek {
 namespace {
-
-constexpr int k_prefill_chunk_tokens = 256;
 
 std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<DeepSeekRuntime>(cfg, std::move(edit_plan));
@@ -59,13 +59,6 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             cfg_.vision_mode == gpu::VisionMode::resident);
     }
 
-    const std::size_t scratch_bytes =
-        measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
-                              k_prefill_chunk_tokens, max_ctx_);
-    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_,
-                                            max_ctx_, 8, scratch_bytes, stream_.get());
-    reserve_state_engram_stages();
-
     ckpt_logits_dev_ =
         cuda::DeviceBuffer(static_cast<std::size_t>(weights_->cfg.vocab_size) * sizeof(float));
     sample_out_dev_ = cuda::DeviceBuffer(sizeof(int32_t) * 8u);
@@ -73,7 +66,7 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     sampler_ws_dev_ = cuda::DeviceBuffer(std::max<std::size_t>(swb.scratch_bytes, 4096u));
     sampler_cnt_dev_ = cuda::DeviceBuffer(std::max<std::size_t>(swb.counter_bytes, 256u));
     CUDA_CHECK(cudaMemsetAsync(sampler_cnt_dev_.data(), 0, sampler_cnt_dev_.bytes(), stream_.get()));
-    mapped_kv_pages_ = (max_ctx_ + 15) / 16;
+    mapped_kv_pages_ = 0;
     batch_sampler_.init(weights_->cfg.vocab_size, 1, 8);
 
     uint64_t h = 14695981039346656037ULL;
@@ -149,6 +142,80 @@ std::unique_ptr<draft::Drafter> DeepSeekRuntime::make_native_drafter(
                                             stream_.get());
 }
 
+std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const noexcept {
+    if (!weights_) return 0;
+    const ModelConfig& mc = weights_->cfg;
+    const auto mla_fmt = (kv_format_ == kv::Format::bf16)
+                             ? kernels::attn::mla::LatentKvFormat::fp16
+                             : kernels::attn::mla::LatentKvFormat::fp8_fp4;
+    constexpr int k_max_b = 8;
+    const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(mla_fmt);
+    std::size_t total =
+        static_cast<std::size_t>(mc.num_layers) *
+        static_cast<std::size_t>(k_window_ring_slots + k_max_b) * win_row_b;
+
+    int max_comp_any = 1;
+    for (int l = 0; l < mc.num_layers; ++l) {
+        if (!schedule_.is_kv_source(l)) continue;
+        const int ratio = std::max(1, schedule_.compress_ratio_of(l));
+        max_comp_any = std::max(max_comp_any, (ctx_tokens + ratio - 1) / ratio);
+        total = vram::sat_add(total, static_cast<std::size_t>(2 + 2 * k_max_b) *
+                                         static_cast<std::size_t>(mc.head_dim) * sizeof(float));
+    }
+    const int block_sz =
+        mc.candidate_block_size > 0 ? mc.candidate_block_size : k_candidate_block_size;
+    const std::size_t mask_stride =
+        static_cast<std::size_t>(std::max(1, (max_comp_any + block_sz - 1) / block_sz));
+    total = vram::sat_add(total, static_cast<std::size_t>(k_prefill_chunk_tokens) * mask_stride);
+
+    const int hc = mc.hc_count > 0 ? mc.hc_count : k_hc_count;
+    total = vram::sat_add(total, static_cast<std::size_t>(k_max_b) * static_cast<std::size_t>(hc) *
+                                     static_cast<std::size_t>(mc.hidden) * sizeof(uint16_t));
+    total = vram::sat_add(total, static_cast<std::size_t>(k_max_b) * 3u *
+                                     static_cast<std::size_t>(mc.hidden) * sizeof(uint16_t));
+    total = vram::sat_add(total, static_cast<std::size_t>(k_max_b) *
+                                     static_cast<std::size_t>(mc.vocab_size) * sizeof(float));
+
+    for (const int lid : schedule_.engram_layer_ids) {
+        if (lid >= 0 && static_cast<std::size_t>(lid) < weights_->layers.size() &&
+            weights_->layers[static_cast<std::size_t>(lid)].engram_host.loaded()) {
+            const std::size_t rb =
+                weights_->layers[static_cast<std::size_t>(lid)].engram_host.row_bytes();
+            total = vram::sat_add(
+                total, static_cast<std::size_t>(k_prefill_chunk_tokens) *
+                           static_cast<std::size_t>(k_engram_total_heads) * rb);
+        }
+    }
+
+    try {
+        const std::size_t scratch_b =
+            measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
+                                  k_prefill_chunk_tokens, ctx_tokens);
+        total = vram::sat_add(total, scratch_b);
+    } catch (...) {
+    }
+    return total;
+}
+
+std::size_t DeepSeekRuntime::finalize_reserve_bytes() const noexcept {
+    if (state_ != nullptr) return 0;
+    const int eff_ctx = (cfg_.memory_plan.fitted_ctx_tokens > 0)
+                            ? std::min(max_ctx_, cfg_.memory_plan.fitted_ctx_tokens)
+                            : max_ctx_;
+    return estimate_state_non_kv_bytes(std::max(16, eff_ctx));
+}
+
+void DeepSeekRuntime::ensure_state() {
+    if (state_ != nullptr) return;
+    const std::size_t scratch_bytes =
+        measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
+                              k_prefill_chunk_tokens, max_ctx_);
+    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_, 8,
+                                            scratch_bytes, stream_.get());
+    reserve_state_engram_stages();
+    mapped_kv_pages_ = (max_ctx_ + 15) / 16;
+}
+
 BatchSpec DeepSeekRuntime::batch_spec() const noexcept {
     const int pages = std::max(1, (max_ctx_ + 15) / 16);
     const std::size_t page_bytes = kv_bytes_for(16);
@@ -159,7 +226,7 @@ BatchSpec DeepSeekRuntime::batch_spec() const noexcept {
     s.max_slots = 1;
     s.recommended_max_slots = 1;
     s.max_kv_pages = pages;
-    s.mapped_kv_pages = mapped_kv_pages_ > 0 ? mapped_kv_pages_ : pages;
+    s.mapped_kv_pages = mapped_kv_pages_;
     s.checkpoint_slots = batch_pool_initialized_ ? checkpoint_slots_ : 1;
     s.kv_page_bytes = page_bytes;
     s.slot_state_bytes = state_ ? state_->scratch.capacity_bytes() : 0;
@@ -174,8 +241,9 @@ void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
     checkpoint_slots_ = std::max(0, cfg.checkpoint_slots);
     batch_pool_initialized_ = true;
     mapped_kv_pages_ = req_pages;
-    if (fitted_ctx > 0 && fitted_ctx != max_ctx_) {
-        max_ctx_ = fitted_ctx;
+    const int target_ctx = fitted_ctx > 0 ? fitted_ctx : max_ctx_;
+    if (!state_ || target_ctx != max_ctx_) {
+        max_ctx_ = target_ctx;
         const std::size_t scratch_bytes =
             measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
                                   k_prefill_chunk_tokens, max_ctx_);
@@ -208,6 +276,7 @@ void DeepSeekRuntime::set_slot_modifiers(int32_t slot_id, const Sampling& sampli
 }
 
 void DeepSeekRuntime::copy_slot(SlotRef dst, SlotRef src) {
+    ensure_state();
     if (dst.kind == SlotKind::checkpoint && src.kind == SlotKind::active && src.id == 0) {
         device_ckpt_ = state_->park(stream_.get());
         CUDA_CHECK(cudaMemcpyAsync(ckpt_logits_dev_.data(), state_->logits_dev.data(),
@@ -222,6 +291,7 @@ void DeepSeekRuntime::copy_slot(SlotRef dst, SlotRef src) {
 SlotSampleResult DeepSeekRuntime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                                      const uint32_t* bitmask_host,
                                                      int bitmask_stride_words) {
+    ensure_state();
     SEPPIA_CHECK(slot_id == 0 && batch_sampler_.is_initialized(),
                  "deepseek::sample_slot_logits: invalid slot");
     return batch_sampler_.sample_single_logits(
@@ -243,6 +313,7 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
 }
 
 void DeepSeekRuntime::set_inputs(std::span<const int32_t> tokens, int position) {
+    ensure_state();
     pending_tokens_.assign(tokens.begin(), tokens.end());
     pending_pos_ = position;
     if (!tokens.empty()) {
@@ -338,6 +409,7 @@ GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, int island) co
 }
 
 const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record_verify_history) {
+    ensure_state();
     SEPPIA_CHECK(m > 0 && m <= 8, "deepseek::DeepSeekRuntime::run_step: m out of range");
     const bool record_taps = bound_drafter_ != nullptr && bound_drafter_->has_taps();
 
@@ -814,6 +886,7 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
 }
 
 PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
+    ensure_state();
     PrefillResult res{};
     const int total = static_cast<int>(req.tokens.size());
     if (total == 0) return res;

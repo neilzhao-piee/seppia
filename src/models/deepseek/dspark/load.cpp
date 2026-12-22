@@ -179,6 +179,9 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
                                                    const draft::Settings& settings,
                                                    const gpu::Facts& /*facts*/, Stream stream) {
     checkpoint::Bundle bundle(weights_path);
+    SEPPIA_CHECK(bundle.find("mtp.main_proj.weight") != nullptr &&
+                     bundle.find("mtp.0.hc_attn.fn.weight") != nullptr,
+                 "deepseek::load_dspark_weights: checkpoint has no DSpark/MTP weights");
     auto out = std::make_unique<DSparkWeights>();
     out->num_layers =
         cfg.num_nextn_predict_layers > 0 ? cfg.num_nextn_predict_layers : k_mtp_layers;

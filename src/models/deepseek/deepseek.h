@@ -49,7 +49,9 @@ class DeepSeekRuntime final : public ModelRuntime {
     bool has_vision() const noexcept override { return vision_ != nullptr && vision_->loaded(); }
     image::GridSpec vision_grid() const noexcept override { return k_vision_grid; }
     bool has_drafter() const noexcept override { return bound_drafter_ != nullptr; }
-    bool has_native_mtp() const noexcept override { return cfg_.model.has_mtp; }
+    bool has_native_mtp() const noexcept override {
+        return cfg_.model.has_mtp && weights_ != nullptr && weights_->has_dspark_weights;
+    }
     bool has_width(int m) const noexcept override;
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
 
@@ -58,6 +60,7 @@ class DeepSeekRuntime final : public ModelRuntime {
                                                         const draft::Settings& settings,
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override { bound_drafter_ = drafter; }
+    std::size_t finalize_reserve_bytes() const noexcept override;
     BatchSpec batch_spec() const noexcept override;
     void init_batch_pool(const PoolConfig& cfg) override;
     void reset_state() override;
@@ -97,6 +100,8 @@ class DeepSeekRuntime final : public ModelRuntime {
                                       const std::vector<cuda::DeviceBuffer>& img_embs);
     GraphKey make_graph_key(int m, bool record_taps, int island = -1) const noexcept;
     void reserve_state_engram_stages();
+    void ensure_state();
+    std::size_t estimate_state_non_kv_bytes(int ctx_tokens) const noexcept;
 
     RuntimeConfig cfg_{};
     edit::Plan edit_plan_{};

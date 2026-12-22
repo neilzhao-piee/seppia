@@ -91,11 +91,18 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         }
     }
 
+    const int ratio = std::max(1, cache.compress_ratio);
+    const int new_comp_est =
+        (update_cache && is_kv_source && (c.is_measuring() || cache.compressed_kv != nullptr))
+            ? ((pos_base + tokens) / ratio - pos_base / ratio)
+            : 0;
+    const int post_compress_len = cache.compress_len + std::max(0, new_comp_est);
+
     const bool run_indexer =
         is_index_source && external_selected_indices == nullptr &&
         (c.is_measuring() ||
          (cache.indexer_k != nullptr &&
-          (cache.compress_len > 0 || cache.compress_len_dev != nullptr)));
+          (post_compress_len > 0 || cache.compress_len_dev != nullptr)));
     Tensor<std::int32_t> local_sel{};
     std::int32_t* sel_dst = out_selected_indices;
     Tensor<__nv_bfloat16> iq_buf{};
@@ -108,9 +115,9 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         }
         iq_buf = c.alloc<__nv_bfloat16>(tokens, indexer_heads * indexer_head_dim);
         iw_buf = c.alloc<float>(tokens, indexer_heads);
-        if (c.is_measuring() || cache.compress_len > indexer_topk ||
+        if (c.is_measuring() || post_compress_len > indexer_topk ||
             cache.compress_len_dev != nullptr) {
-            const int cap_len = std::max(cache.compress_len, indexer_topk);
+            const int cap_len = std::max(post_compress_len, indexer_topk);
             score_scratch = c.alloc<float>(tokens, cap_len);
         }
     }

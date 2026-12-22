@@ -13,6 +13,7 @@
 #include "models/common/host_table.h"
 #include "models/common/weight_layout.h"
 #include "models/deepseek/names.h"
+#include "seppia/vram.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -836,13 +837,32 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         }
     }
 
+    out->has_dspark_weights = bundle.find("mtp.main_proj.weight") != nullptr &&
+                              bundle.find("mtp.0.hc_attn.fn.weight") != nullptr;
+
     cuda::sync_setup(stream);
 
     std::size_t free_vram = 0;
     std::size_t total_vram = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+    const std::size_t plan_floor =
+        cfg.vram_floor_bytes > 0
+            ? cfg.vram_floor_bytes
+            : (!cfg.memory_plan.cards.empty() ? cfg.memory_plan.cards[0].vram_floor_bytes
+                                              : std::size_t{0});
+    const std::size_t plan_runtime =
+        !cfg.memory_plan.cards.empty()
+            ? vram::sat_add(cfg.memory_plan.cards[0].kv_initial_mapped_bytes,
+                            cfg.memory_plan.cards[0].scratch_and_graph_bytes)
+            : std::size_t{0};
+    const std::size_t tier_overhead =
+        static_cast<std::size_t>(std::max(1, n_layers)) * (std::size_t{8} << 20) +
+        (std::size_t{256} << 20);
     const std::size_t vram_reserve =
-        std::min(free_vram / 4u, k_vram_runtime_reserve_bytes);
+        (plan_floor > 0 || plan_runtime > 0)
+            ? vram::sat_add(vram::sat_add(plan_floor, tier_overhead),
+                            std::max(plan_runtime, k_vram_runtime_reserve_bytes / 2u))
+            : std::min(free_vram / 4u, k_vram_runtime_reserve_bytes);
     const bool plan_requests_offload = [&]() {
         for (const auto& lp : cfg.memory_plan.expert_layers) {
             if (lp.ram_slots > 0 || lp.nvme_slots > 0) return true;
@@ -861,8 +881,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         }
     } else {
         const std::size_t avail_vram_for_experts =
-            free_vram > k_vram_runtime_reserve_bytes ? (free_vram - k_vram_runtime_reserve_bytes)
-                                                     : (free_vram / 2u);
+            free_vram > vram_reserve ? (free_vram - vram_reserve) : (free_vram / 2u);
         const os::HostMemInfo hmem = os::host_mem_info();
         const std::size_t os_reserve =
             std::max(hmem.total_bytes / 5u, std::min(k_min_host_headroom_bytes, hmem.total_bytes / 3u));
