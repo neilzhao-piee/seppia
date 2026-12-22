@@ -727,10 +727,13 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         }
     }
     if (req.checkpoint_split_count == 0) {
+        const int tail_tokens =
+            rendered.trailing_turn_tokens > rendered.gen_prompt_tokens
+                ? (rendered.trailing_turn_tokens + 1)
+                : rendered.gen_prompt_tokens;
         const int end_split =
-            (rendered.gen_prompt_tokens > 0 &&
-             static_cast<std::size_t>(rendered.gen_prompt_tokens) < rendered.ids.size())
-                ? (static_cast<int>(rendered.ids.size()) - rendered.gen_prompt_tokens)
+            (tail_tokens > 0 && static_cast<std::size_t>(tail_tokens) < rendered.ids.size())
+                ? (static_cast<int>(rendered.ids.size()) - tail_tokens)
                 : 0;
         int prev_split = 0;
         if (render_messages->is_array() && render_messages->size() >= 2) {

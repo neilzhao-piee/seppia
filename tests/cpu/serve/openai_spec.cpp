@@ -720,6 +720,34 @@ void test_multi_turn_prior_turn_checkpoint_split() {
                                  cb.prompt_ids.begin()));
 }
 
+void test_single_turn_prefix_extension_checkpoint_split_all_mod16() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    TestServer ts(make_reply_cfg("qwen4-prefix-ext", fmt, "</think>ok<|im_end|>"), fmt);
+
+    std::string base = "Analyze this repeating telemetry block for prefix caching:";
+    for (int i = 0; i < 40; ++i) base += " metric" + std::to_string(i) + "=42";
+
+    for (int pad = 0; pad < 16; ++pad) {
+        const std::string p1 = base + std::string(static_cast<std::size_t>(pad), 'x') + " end";
+        const std::string p2 = p1 + "\nConfirm again concisely.";
+        const std::size_t before = ts.engine.calls().size();
+        (void)post_json(ts.cli, "/v1/chat/completions", chat_req("qwen4-prefix-ext", p1));
+        (void)post_json(ts.cli, "/v1/chat/completions", chat_req("qwen4-prefix-ext", p2));
+        const auto calls = ts.engine.calls();
+        SEPPIA_TEST_EQ(calls.size(), before + 2);
+        const auto& c1 = calls[before];
+        const auto& c2 = calls[before + 1];
+        SEPPIA_TEST_CHECK(c1.checkpoint_split_count >= 1);
+        const int aligned = (c1.checkpoint_splits[0] / 16) * 16;
+        SEPPIA_TEST_CHECK(aligned >= 16);
+        SEPPIA_TEST_CHECK(static_cast<std::size_t>(aligned) < c1.prompt_ids.size());
+        SEPPIA_TEST_CHECK(static_cast<std::size_t>(aligned) < c2.prompt_ids.size());
+        SEPPIA_TEST_CHECK(std::equal(c1.prompt_ids.begin(),
+                                     c1.prompt_ids.begin() + static_cast<std::ptrdiff_t>(aligned),
+                                     c2.prompt_ids.begin()));
+    }
+}
+
 void test_context_length_exceeded_message() {
     const text::ChatFormat fmt = make_qwen4_chat_format();
     TestServer ts(make_reply_cfg("ctx-err", fmt, "", 256), fmt);
@@ -2539,6 +2567,7 @@ int main() {
         test_chat_completions_timings();
         test_anthropic_branch_checkpoint_split();
         test_multi_turn_prior_turn_checkpoint_split();
+        test_single_turn_prefix_extension_checkpoint_split_all_mod16();
         test_context_length_exceeded_message();
         test_logprobs_suite();
         test_thinking_answer_reserve_and_loop_guard();

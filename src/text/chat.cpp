@@ -1044,6 +1044,15 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         for (std::size_t i = prompt.ids.size(); i-- > lo;) {
             if (prompt.ids[i] == data_->turn_open_id) {
                 prompt.gen_prompt_tokens = static_cast<int>(prompt.ids.size() - i);
+                if (data_->turn_close_id >= 0 && i > 0) {
+                    const std::size_t close_lo = i > 4 ? i - 4 : 0;
+                    for (std::size_t j = i; j-- > close_lo;) {
+                        if (prompt.ids[j] == data_->turn_close_id) {
+                            prompt.trailing_turn_tokens = static_cast<int>(prompt.ids.size() - j);
+                            break;
+                        }
+                    }
+                }
                 break;
             }
         }

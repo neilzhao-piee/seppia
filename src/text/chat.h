@@ -149,6 +149,7 @@ struct RenderedPrompt {
     std::string text;
     std::vector<int32_t> prefill_ids;
     int gen_prompt_tokens = 0;
+    int trailing_turn_tokens = 0;
 };
 
 struct ToolCallDelta {
